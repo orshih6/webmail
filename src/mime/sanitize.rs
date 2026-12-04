@@ -15,7 +15,9 @@ use std::{
 };
 
 /// On a phone-width frame, fixed-width (600px) newsletter tables shrink to fit instead of
-/// being cut off at the right edge.
+/// being cut off at the right edge; `min-width` is dropped too, since a cell with
+/// `min-width:394px` (Instagram) otherwise widens every table around it, and so do a cell's
+/// `width` attribute (a minimum in table layout) and `white-space:nowrap` text.
 /// `break-word`, not `anywhere`: `anywhere` also shrinks min-content widths, which collapses
 /// table-based newsletter layouts into narrow columns with words broken mid-letter.
 const FRAME_STYLE: &str = "html{margin:0;padding:0}body{margin:0;padding:12px;\
@@ -23,7 +25,8 @@ font:14px/1.5 system-ui,sans-serif;color:#1f2328;background:#fff;overflow-wrap:b
 img{max-width:100%;height:auto}pre{white-space:pre-wrap}\
 blockquote{margin:0 0 0 .5em;padding-left:.75em;border-left:3px solid #d0d7de}\
 @media (max-width:640px){body{padding:8px}table{width:100%!important;max-width:100%!important}\
-td,th{height:auto!important}img{height:auto!important}}";
+td,th{height:auto!important}td[width],th[width]{width:auto!important}\
+[style*=nowrap]{white-space:normal!important}img{height:auto!important}*{min-width:0!important}}";
 
 /// Returns the full HTML document and whether any remote resource was removed.
 pub fn document(html: &str, cids: &HashMap<String, String>, allow_remote: bool) -> (String, bool) {
