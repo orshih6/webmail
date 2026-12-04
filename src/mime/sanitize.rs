@@ -14,9 +14,16 @@ use std::{
     },
 };
 
-const FRAME_STYLE: &str = "html,body{margin:0;padding:12px;font:14px/1.5 system-ui,sans-serif;\
-color:#1f2328;background:#fff;overflow-wrap:anywhere}img{max-width:100%;height:auto}\
-pre{white-space:pre-wrap}blockquote{margin:0 0 0 .5em;padding-left:.75em;border-left:3px solid #d0d7de}";
+/// On a phone-width frame, fixed-width (600px) newsletter tables shrink to fit instead of
+/// being cut off at the right edge.
+/// `break-word`, not `anywhere`: `anywhere` also shrinks min-content widths, which collapses
+/// table-based newsletter layouts into narrow columns with words broken mid-letter.
+const FRAME_STYLE: &str = "html{margin:0;padding:0}body{margin:0;padding:12px;\
+font:14px/1.5 system-ui,sans-serif;color:#1f2328;background:#fff;overflow-wrap:break-word}\
+img{max-width:100%;height:auto}pre{white-space:pre-wrap}\
+blockquote{margin:0 0 0 .5em;padding-left:.75em;border-left:3px solid #d0d7de}\
+@media (max-width:640px){body{padding:8px}table{width:100%!important;max-width:100%!important}\
+td,th{height:auto!important}img{height:auto!important}}";
 
 /// Returns the full HTML document and whether any remote resource was removed.
 pub fn document(html: &str, cids: &HashMap<String, String>, allow_remote: bool) -> (String, bool) {
@@ -60,6 +67,131 @@ fn is_remote(url: &str) -> bool {
     u.starts_with("http:") || u.starts_with("https:") || u.starts_with("//")
 }
 
+/// A remote URL the user allowed, as the frame may load it. The frame inherits the app's
+/// CSP (`img-src https:`), so a plain `http:` image would stay broken even after "Show
+/// images"; ask for the same resource over HTTPS, as browsers' mixed-content upgrade does.
+fn allowed_remote(url: &str) -> Cow<'_, str> {
+    let t = url.trim();
+    match t.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("http:") => Cow::Owned(format!("https:{}", &t[5..])),
+        _ => Cow::Borrowed(url),
+    }
+}
+
+/// The value of a legacy colour attribute (`bgcolor`, `text`), if it is a plain colour.
+fn plain_color(v: &str) -> Option<&str> {
+    let v = v.trim();
+    (!v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '#'))
+        .then_some(v)
+}
+
+/// Attributes of a start tag (`rest` begins right after the tag name), lowercased names.
+fn tag_attributes(rest: &str) -> (Vec<(String, String)>, usize) {
+    let b = rest.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'>' {
+            return (attrs, (i + 1).min(b.len()));
+        }
+        let start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/') {
+            i += 1;
+        }
+        let name = rest[start..i].to_ascii_lowercase();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < b.len() && b[i] == b'=' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                let vs = i + 1;
+                i = vs;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                value = rest[vs..i].to_owned();
+                i = (i + 1).min(b.len());
+            } else {
+                let vs = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                    i += 1;
+                }
+                value = rest[vs..i].to_owned();
+            }
+        }
+        attrs.push((name, value));
+    }
+}
+
+/// A fragment sanitizer drops `<body>` and with it the message's page colours: a newsletter
+/// with white text on a dark body would render white on white. Turn the body into a
+/// wrapper `<div>` whose style carries them (the result is sanitized like any style).
+fn lift_body(html: &str) -> Cow<'_, str> {
+    let lower = html.to_ascii_lowercase();
+    let Some(open) = lower.match_indices("<body").map(|(i, _)| i).find(|&i| {
+        lower[i + 5..]
+            .bytes()
+            .next()
+            .is_none_or(|c| c.is_ascii_whitespace() || c == b'>' || c == b'/')
+    }) else {
+        return Cow::Borrowed(html);
+    };
+    let (attrs, len) = tag_attributes(&html[open + 5..]);
+    let mut style = String::new();
+    let mut background = None;
+    for (name, value) in &attrs {
+        match name.as_str() {
+            "bgcolor" => {
+                if let Some(c) = plain_color(value) {
+                    style.push_str(&format!("background-color:{c};"));
+                }
+            }
+            "text" => {
+                if let Some(c) = plain_color(value) {
+                    style.push_str(&format!("color:{c};"));
+                }
+            }
+            // As a style, so the CSS rules for remote content (blocking, https) apply.
+            "background" if !value.contains(['"', '\'', '(', ')', '\\']) => {
+                background = Some(value.trim().to_owned())
+            }
+            _ => {}
+        }
+    }
+    if let Some(bg) = background {
+        style.push_str(&format!("background-image:url('{bg}');"));
+    }
+    if let Some((_, s)) = attrs.iter().find(|(n, _)| n == "style") {
+        style.push_str(s);
+    }
+    let mut tag = String::from("<div");
+    if !style.is_empty() {
+        tag.push_str(&format!(" style=\"{}\"", escape(&style)));
+    }
+    tag.push('>');
+    let after = &html[open + 5 + len..];
+    let after_lower = &lower[open + 5 + len..];
+    let body = match after_lower.rfind("</body") {
+        Some(c) => {
+            let end = after_lower[c..]
+                .find('>')
+                .map_or(after.len(), |e| c + e + 1);
+            format!("{}</div>{}", &after[..c], &after[end..])
+        }
+        None => format!("{after}</div>"),
+    };
+    Cow::Owned(format!("{}{tag}{body}", &html[..open]))
+}
+
 fn clean(
     html: &str,
     cids: &HashMap<String, String>,
@@ -67,8 +199,11 @@ fn clean(
     blocked: Arc<AtomicBool>,
 ) -> String {
     let cids = cids.clone();
+    let html = lift_body(html);
     let mut b = ammonia::Builder::default();
     b.rm_clean_content_tags(&["style"])
+        // A <title> in the message's <head> would otherwise show up as text above the mail.
+        .add_clean_content_tags(&["title"])
         .add_tags(&["style", "center", "font"])
         .add_generic_attributes(&[
             "style",
@@ -85,6 +220,10 @@ fn clean(
             "dir",
         ])
         .add_tag_attributes("font", &["face", "size", "color"])
+        .add_tag_attributes("table", &["background"])
+        .add_tag_attributes("td", &["background"])
+        .add_tag_attributes("th", &["background"])
+        .add_tag_attributes("tr", &["background"])
         .url_schemes(HashSet::from(["http", "https", "mailto", "data", "cid"]))
         .link_rel(Some("noopener noreferrer"))
         .set_tag_attribute_value("a", "target", "_blank")
@@ -100,7 +239,21 @@ fn clean(
                     }
                     if is_remote(v) {
                         if allow_remote {
-                            return Some(Cow::Borrowed(value));
+                            return Some(allowed_remote(value));
+                        }
+                        blocked.store(true, Ordering::Relaxed);
+                    }
+                    None
+                }
+                // Legacy background images on tables and cells.
+                (_, "background") => {
+                    let v = value.trim();
+                    if v.to_ascii_lowercase().starts_with("data:image/") {
+                        return Some(Cow::Borrowed(value));
+                    }
+                    if is_remote(v) {
+                        if allow_remote {
+                            return Some(allowed_remote(value));
                         }
                         blocked.store(true, Ordering::Relaxed);
                     }
@@ -121,7 +274,7 @@ fn clean(
                 _ => Some(Cow::Borrowed(value)),
             },
         );
-    b.clean(html).to_string()
+    b.clean(&html).to_string()
 }
 
 /// Strips `@import` always, and `url(...)` pointing anywhere but `data:` unless remote
@@ -150,8 +303,19 @@ pub fn neutralize_css(css: &str, allow_remote: bool) -> (String, bool) {
                 .trim()
                 .trim_matches(|c| c == '"' || c == '\'')
                 .trim();
-            if inner.starts_with("data:") || allow_remote {
+            if inner.starts_with("data:") {
                 out.push_str(&css[i..close]);
+            } else if allow_remote {
+                // Same upgrade as for <img>: the frame's CSP only lets https: images load.
+                let seg = &css[i..close];
+                match seg.to_ascii_lowercase().find("http:") {
+                    Some(h) if inner.starts_with("http:") => {
+                        out.push_str(&seg[..h]);
+                        out.push_str("https:");
+                        out.push_str(&seg[h + 5..]);
+                    }
+                    _ => out.push_str(seg),
+                }
             } else {
                 hit = true;
                 out.push_str("none");
@@ -198,6 +362,48 @@ mod tests {
 
     fn doc(html: &str) -> (String, bool) {
         document(html, &HashMap::new(), false)
+    }
+
+    #[test]
+    fn full_documents_keep_page_colours_and_drop_the_title() {
+        let (d, _) = doc(
+            r##"<html><head><title>Weekly digest</title><style>.a{color:red}</style></head>
+               <BODY bgcolor="#111111" text=white style="padding:0"><p class="a">hi</p></body></html>"##,
+        );
+        assert!(!d.contains("Weekly digest"), "{d}");
+        assert!(d.contains(".a{color:red}"), "{d}");
+        assert!(
+            d.contains(r#"<div style="background-color:#111111;color:white;padding:0"><p class="a">hi</p></div>"#),
+            "{d}"
+        );
+        // A hostile body attribute can't break out of the generated style.
+        let (d, _) = doc(r#"<body bgcolor='red" onload="x' style="color:red"><p>x</p></body>"#);
+        assert!(!d.contains("onload"), "{d}");
+    }
+
+    #[test]
+    fn body_background_follows_remote_rules() {
+        let html = r#"<body background="http://t.example/bg.png"><p>x</p></body>"#;
+        let (d, blocked) = doc(html);
+        assert!(blocked && !d.contains("t.example"), "{d}");
+        let (d, _) = document(html, &HashMap::new(), true);
+        assert!(d.contains("https://t.example/bg.png"), "{d}");
+    }
+
+    #[test]
+    fn allowed_http_images_load_over_https() {
+        let (d, _) = document(
+            r#"<img src="http://t.example/p.png"><table background="HTTP://t.example/t.png"><tr><td style="background:url(http://t.example/c.png)">x</td></tr></table>"#,
+            &HashMap::new(),
+            true,
+        );
+        assert!(d.contains(r#"src="https://t.example/p.png""#), "{d}");
+        assert!(d.contains(r#"background="https://t.example/t.png""#), "{d}");
+        assert!(d.contains("url(https://t.example/c.png)"), "{d}");
+        assert!(!d.contains("http://"), "{d}");
+        let (d, blocked) =
+            doc(r#"<table background="https://t/x.png"><tr><td>x</td></tr></table>"#);
+        assert!(blocked && !d.contains("https://t/"), "{d}");
     }
 
     #[test]

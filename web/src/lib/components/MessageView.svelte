@@ -36,8 +36,9 @@ export function prefetchMessage(folder: string, uid: number) {
 <script lang="ts">
 import { ApiError, api, get, qs } from '$lib/api/client';
 import type { MessageDetail } from '$lib/api/types/MessageDetail';
-import { display, fullList, longDate, size } from '$lib/format';
-import { fail, toast } from '$lib/state.svelte';
+import { display, fullList, linkify, longDate, size } from '$lib/format';
+import { app, fail, toast } from '$lib/state.svelte';
+import type { Prefs } from '$lib/api/types/Prefs';
 import Icon from './Icon.svelte';
 import Skeleton from './Skeleton.svelte';
 
@@ -118,6 +119,24 @@ async function addSender() {
 	}
 }
 
+/** "Always show images from this sender": a saved contact, and (if images were never shown
+ *  automatically) the "from contacts" preference, which the server applies on every open. */
+async function trustSender() {
+	const from = detail?.from;
+	if (!from) return;
+	try {
+		await api('POST', '/contacts', { id: null, name: from.name ?? '', email: from.email });
+		added = true;
+		if (app.prefs.remote_images === 'never') {
+			app.prefs = await api<Prefs>('POST', '/prefs', { ...app.prefs, remote_images: 'contacts' });
+		}
+		images = true;
+		toast(`Images from ${display(from)} will always load. Change this in Settings.`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
 const attachmentUrl = (index: number, inline = false) =>
 	`/api/attachment?${qs({ folder, uid, index, inline: inline ? 1 : undefined })}`;
 const previewable = (t: string) =>
@@ -158,6 +177,10 @@ const imageAttachments = $derived(
 				<Icon name="image" size={16} />
 				<span>Remote images are hidden to protect your privacy.</span>
 				<button class="link" onclick={() => (images = true)}>Show images</button>
+				{#if detail.from && app.prefs.remote_images !== 'always'}
+					<span class="sep" aria-hidden="true">·</span>
+					<button class="link" onclick={trustSender}>Always from this sender</button>
+				{/if}
 			</div>
 		{/if}
 
@@ -201,7 +224,11 @@ const imageAttachments = $derived(
 				></iframe>
 			{/key}
 		{:else}
-			<pre class="text">{detail.text ?? ''}</pre>
+			<pre class="text">{#each linkify(detail.text ?? '') as p, i (i)}{#if p.href}<a
+						href={p.href}
+						target="_blank"
+						rel="noopener noreferrer">{p.text}</a
+					>{:else}{p.text}{/if}{/each}</pre>
 		{/if}
 	</article>
 {:else}
@@ -276,6 +303,7 @@ const imageAttachments = $derived(
 	}
 	.notice {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
 		margin: 0 24px 10px;
@@ -285,7 +313,14 @@ const imageAttachments = $derived(
 		color: var(--text-soft);
 		font-size: 13px;
 	}
+	.notice span:not(.sep) {
+		flex: 1;
+	}
+	.sep {
+		color: var(--text-faint);
+	}
 	.link {
+		white-space: nowrap;
 		border: 0;
 		background: none;
 		padding: 0;
@@ -364,5 +399,50 @@ const imageAttachments = $derived(
 	.placeholder {
 		flex: 1;
 		min-height: 0;
+	}
+	/* Phone: the date goes under the sender instead of squeezing it into a narrow column,
+	   and the message uses the full width. */
+	@media (max-width: 760px) {
+		header {
+			padding: 14px 14px 10px;
+		}
+		h2 {
+			font-size: 18px;
+		}
+		.meta {
+			flex-wrap: wrap;
+			column-gap: 10px;
+			row-gap: 2px;
+		}
+		.who {
+			flex-basis: calc(100% - 50px);
+		}
+		time {
+			flex-basis: 100%;
+			padding-left: 48px;
+		}
+		.addr {
+			overflow-wrap: anywhere;
+		}
+		.notice,
+		.attachments,
+		.previews {
+			margin-left: 14px;
+			margin-right: 14px;
+			padding-left: 0;
+			padding-right: 0;
+		}
+		.notice {
+			padding: 8px 12px;
+		}
+		iframe {
+			width: 100%;
+			margin: 0;
+			border-width: 1px 0 0;
+			border-radius: 0;
+		}
+		.text {
+			padding: 4px 14px 20px;
+		}
 	}
 </style>

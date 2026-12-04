@@ -5,11 +5,14 @@
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="color-scheme" content="light dark" />
 		<title>Webmail</title>
-		<meta name="theme-color" content="#3b5bdb" />
+		<!-- Browser chrome (mobile address bar) matches the page, not a blue band above a white app. -->
+		<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+		<meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
 		<link rel="icon" href="/icons/logo.svg" type="image/svg+xml" />
 		<link rel="icon" href="/icons/favicon-32.png" sizes="32x32" type="image/png" />
 		<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
 		<link rel="manifest" href="/manifest.webmanifest" />
+		<script src="/theme.js"></script>
 		%sveltekit.head%
 	</head>
 	<body>

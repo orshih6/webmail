@@ -36,3 +36,35 @@ export function folderUrl(path: string, extra: Record<string, string | number> =
 	for (const [k, v] of Object.entries(extra)) p.set(k, String(v));
 	return `/mail?${p}`;
 }
+
+export type TextPart = { text: string; href?: string };
+
+const LINK = /\b(?:https?:\/\/|www\.)[^\s<>"]+|\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/gi;
+
+/** Splits plain-text mail into text and links (http(s), www., e-mail addresses), so URLs
+ *  are clickable without ever putting message text into the page as HTML. */
+export function linkify(text: string): TextPart[] {
+	const out: TextPart[] = [];
+	let last = 0;
+	for (const m of text.matchAll(LINK)) {
+		let url = m[0];
+		// Sentence punctuation and a closing bracket the URL didn't open are not part of it.
+		while (/[.,;:!?'")\]>]$/.test(url)) {
+			const ch = url.at(-1);
+			if (ch === ')' && url.split('(').length >= url.split(')').length) break; // balanced: keep
+			url = url.slice(0, -1);
+		}
+		const start = m.index ?? 0;
+		if (start > last) out.push({ text: text.slice(last, start) });
+		const href =
+			url.includes('@') && !/^(https?:|www\.)/i.test(url)
+				? `mailto:${url}`
+				: /^www\./i.test(url)
+					? `https://${url}`
+					: url;
+		out.push({ text: url, href });
+		last = start + url.length;
+	}
+	if (last < text.length) out.push({ text: text.slice(last) });
+	return out;
+}
