@@ -175,12 +175,14 @@ const imageAttachments = $derived(
 		{#if detail.remote_images_blocked}
 			<div class="notice">
 				<Icon name="image" size={16} />
-				<span>Remote images are hidden to protect your privacy.</span>
-				<button class="link" onclick={() => (images = true)}>Show images</button>
-				{#if detail.from && app.prefs.remote_images !== 'always'}
-					<span class="sep" aria-hidden="true">·</span>
-					<button class="link" onclick={trustSender}>Always from this sender</button>
-				{/if}
+				<span class="why">Remote images are hidden to protect your privacy.</span>
+				<span class="choices">
+					<button class="link" onclick={() => (images = true)}>Show images</button>
+					{#if detail.from && app.prefs.remote_images !== 'always'}
+						<span class="sep" aria-hidden="true">·</span>
+						<button class="link" onclick={trustSender}>Always from this sender</button>
+					{/if}
+				</span>
 			</div>
 		{/if}
 
@@ -313,8 +315,16 @@ const imageAttachments = $derived(
 		color: var(--text-soft);
 		font-size: 13px;
 	}
-	.notice span:not(.sep) {
-		flex: 1;
+	/* The text keeps a readable width; when there isn't room the links wrap to the next line
+	   instead of squeezing the text into a column of single words (phones). */
+	.notice .why {
+		flex: 1 1 220px;
+	}
+	.choices {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
 	}
 	.sep {
 		color: var(--text-faint);

@@ -275,6 +275,15 @@ fn clean(
                     (v.starts_with("http:") || v.starts_with("https:") || v.starts_with("mailto:"))
                         .then_some(Cow::Borrowed(value))
                 }
+                // With images blocked, an image's own `display:…!important` would beat the
+                // frame's rule that hides blocked images (inline !important wins).
+                ("img", "style") if !allow_remote => {
+                    let (css, hit) = neutralize_css(&strip_important(value), false);
+                    if hit {
+                        blocked.store(true, Ordering::Relaxed);
+                    }
+                    Some(Cow::Owned(css))
+                }
                 (_, "style") => {
                     let (css, hit) = neutralize_css(value, allow_remote);
                     if hit {
@@ -286,6 +295,26 @@ fn clean(
             },
         );
     b.clean(&html).to_string()
+}
+
+/// `css` without any `!important` (also written `! important`).
+fn strip_important(css: &str) -> String {
+    let lower = css.to_ascii_lowercase();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0;
+    while i < css.len() {
+        if lower[i..].starts_with('!') {
+            let rest = lower[i + 1..].trim_start();
+            if rest.starts_with("important") {
+                i = css.len() - rest.len() + "important".len();
+                continue;
+            }
+        }
+        let ch = css[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Strips `@import` always, and `url(...)` pointing anywhere but `data:` unless remote
@@ -467,6 +496,13 @@ mod tests {
         assert!(d.contains("img:not([src]){display:none"), "{d}");
         let (d, _) = document(r#"<img src="https://t/p.gif">"#, &HashMap::new(), true);
         assert!(!d.contains("img:not([src])"), "{d}");
+        // PostHog: an inline !important display would win over the hiding rule.
+        let (d, _) = doc(
+            r#"<img src="https://t/p.gif" style="display: inline-block !important;width:30%">"#,
+        );
+        assert!(!d.contains("important\""), "{d}");
+        assert!(d.contains("display: inline-block ;width:30%"), "{d}");
+        assert_eq!(strip_important("a:b ! IMPORTANT;c:d!important"), "a:b ;c:d");
     }
 
     #[test]
