@@ -31,7 +31,15 @@ td,th{height:auto!important}td[width],th[width]{width:auto!important}\
 /// Returns the full HTML document and whether any remote resource was removed.
 pub fn document(html: &str, cids: &HashMap<String, String>, allow_remote: bool) -> (String, bool) {
     let (body, blocked) = body(html, cids, allow_remote);
-    (wrap(&body, ""), blocked)
+    // A blocked image keeps its <img> without a src: browsers draw a broken-image icon and
+    // its alt text (often underlined, inside a link) where the picture would be. Leave them
+    // out until the user shows images; the notice above the message says they are hidden.
+    let head = if blocked {
+        "<style>img:not([src]){display:none!important}</style>"
+    } else {
+        ""
+    };
+    (wrap(&body, head), blocked)
 }
 
 /// The sanitized body fragment, and whether any remote resource was removed.
@@ -450,6 +458,15 @@ mod tests {
         assert!(blocked);
         assert!(!d.contains("https://t/"), "{d}");
         assert!(d.contains("data:image/png;base64,AA=="));
+    }
+
+    #[test]
+    fn blocked_images_take_no_space() {
+        let (d, blocked) = doc(r#"<img src="https://t/p.gif" alt="Hero" width="560">"#);
+        assert!(blocked);
+        assert!(d.contains("img:not([src]){display:none"), "{d}");
+        let (d, _) = document(r#"<img src="https://t/p.gif">"#, &HashMap::new(), true);
+        assert!(!d.contains("img:not([src])"), "{d}");
     }
 
     #[test]
