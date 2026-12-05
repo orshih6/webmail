@@ -20,6 +20,7 @@ fn test_app() -> axum::Router {
         sieve_host: None,
         sieve_port: 4190,
         sieve_tls_name: None,
+        schedule_key: None,
         tls_accept_invalid_certs: false,
         cookie_secure: true,
         mail_timeout: std::time::Duration::from_secs(30),

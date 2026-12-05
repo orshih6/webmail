@@ -135,13 +135,23 @@ pub fn build(
         )
     );
 
+    // A message sent later is dated when it goes out.
+    let date = match req.send_at.as_deref() {
+        Some(t) => chrono::DateTime::parse_from_rfc3339(t)
+            .map_err(|_| AppError::BadRequest("invalid send time".into()))?
+            .into(),
+        None => std::time::SystemTime::now(),
+    };
     let make = |keep_bcc: bool| -> AppResult<Message> {
         let mut b = Message::builder()
             .from(from.clone())
             .subject(req.subject.trim())
             .message_id(Some(format!("<{message_id}>")))
-            .date_now()
+            .date(date)
             .user_agent(sender.app_name.to_owned());
+        if req.receipt {
+            b = b.header(DispositionNotificationTo(from.to_string()));
+        }
         if let Some(r) = &reply_to {
             b = b.reply_to(r.clone());
         }
@@ -233,24 +243,78 @@ pub fn build(
     })
 }
 
-pub async fn send(cfg: &Config, user: &str, pass: &str, msg: &Message) -> AppResult<()> {
+/// `Disposition-Notification-To` (RFC 8098): asks the recipient for a read receipt.
+#[derive(Clone)]
+struct DispositionNotificationTo(String);
+
+impl lettre::message::header::Header for DispositionNotificationTo {
+    fn name() -> lettre::message::header::HeaderName {
+        lettre::message::header::HeaderName::new_from_ascii_str("Disposition-Notification-To")
+    }
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.to_owned()))
+    }
+    fn display(&self) -> lettre::message::header::HeaderValue {
+        lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
+    }
+}
+
+fn transport(
+    cfg: &Config,
+    user: &str,
+    pass: &str,
+) -> AppResult<AsyncSmtpTransport<Tokio1Executor>> {
     let tls = TlsParameters::builder(cfg.smtp_host.clone())
         .dangerous_accept_invalid_certs(cfg.tls_accept_invalid_certs)
         .build_rustls()
         .map_err(|e| AppError::Mail(format!("smtp tls: {e}")))?;
-    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(cfg.smtp_host.as_str())
-        .port(cfg.smtp_port)
-        .tls(Tls::Wrapper(tls))
-        .credentials(Credentials::new(user.to_owned(), pass.to_owned()))
-        .timeout(Some(Duration::from_secs(60)))
-        .build();
-    transport.send(msg.clone()).await.map_err(|e| {
-        if e.is_permanent() {
-            AppError::BadRequest(format!("rejected by the mail server: {e}"))
-        } else {
-            AppError::Mail(format!("send: {e}"))
-        }
-    })?;
+    Ok(
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(cfg.smtp_host.as_str())
+            .port(cfg.smtp_port)
+            .tls(Tls::Wrapper(tls))
+            .credentials(Credentials::new(user.to_owned(), pass.to_owned()))
+            .timeout(Some(Duration::from_secs(60)))
+            .build(),
+    )
+}
+
+fn smtp_error(e: lettre::transport::smtp::Error) -> AppError {
+    if e.is_permanent() {
+        AppError::BadRequest(format!("rejected by the mail server: {e}"))
+    } else {
+        AppError::Mail(format!("send: {e}"))
+    }
+}
+
+pub async fn send(cfg: &Config, user: &str, pass: &str, msg: &Message) -> AppResult<()> {
+    transport(cfg, user, pass)?
+        .send(msg.clone())
+        .await
+        .map_err(smtp_error)?;
+    Ok(())
+}
+
+/// Sends bytes that are already a complete message. `from: None` is the null sender
+/// (`MAIL FROM:<>`), which read receipts use so they never bounce back.
+pub async fn send_raw(
+    cfg: &Config,
+    user: &str,
+    pass: &str,
+    from: Option<&str>,
+    to: &[String],
+    bytes: &[u8],
+) -> AppResult<()> {
+    let parse = |a: &str| {
+        lettre::Address::from_str(a)
+            .map_err(|_| AppError::BadRequest(format!("invalid address {a}")))
+    };
+    let from = from.map(parse).transpose()?;
+    let to = to.iter().map(|a| parse(a)).collect::<AppResult<Vec<_>>>()?;
+    let envelope = Envelope::new(from, to).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    transport(cfg, user, pass)?
+        .send_raw(&envelope, bytes)
+        .await
+        .map_err(smtp_error)?;
     Ok(())
 }
 
@@ -275,6 +339,8 @@ mod tests_support {
             identity: None,
             html: None,
             inline_uploads: vec![],
+            receipt: false,
+            send_at: None,
         }
     }
 }

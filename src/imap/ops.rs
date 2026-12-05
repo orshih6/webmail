@@ -14,7 +14,7 @@ use super::{Session, utf7};
 use crate::{
     error::{AppError, AppResult},
     mime,
-    types::{FlagName, Flags, Folder, MessageSummary, Quota, SortKey, Special},
+    types::{FlagName, Flags, Folder, InviteReply, MessageSummary, Quota, SortKey, Special},
 };
 
 /// The Inbox's storage quota, or `None` when the server has no QUOTA extension or sets no
@@ -484,6 +484,28 @@ pub fn uid_set(uids: &[u32]) -> AppResult<String> {
         .join(","))
 }
 
+/// RFC 3503: a read receipt was sent (or declined) for this message.
+pub const MDN_SENT: &str = "$MDNSent";
+
+/// Keyword recording how the user answered an invitation.
+pub fn invite_keyword(r: InviteReply) -> &'static str {
+    match r {
+        InviteReply::Accepted => "$InviteAccepted",
+        InviteReply::Tentative => "$InviteTentative",
+        InviteReply::Declined => "$InviteDeclined",
+    }
+}
+
+fn invite_reply_of(keyword: &str) -> Option<InviteReply> {
+    [
+        InviteReply::Accepted,
+        InviteReply::Tentative,
+        InviteReply::Declined,
+    ]
+    .into_iter()
+    .find(|r| keyword.eq_ignore_ascii_case(invite_keyword(*r)))
+}
+
 fn flags_of(f: &async_imap::types::Fetch) -> Flags {
     let mut out = Flags::default();
     for flag in f.flags() {
@@ -493,6 +515,12 @@ fn flags_of(f: &async_imap::types::Fetch) -> Flags {
             Flag::Answered => out.answered = true,
             Flag::Draft => out.draft = true,
             Flag::Custom(c) if c.eq_ignore_ascii_case("$Forwarded") => out.forwarded = true,
+            Flag::Custom(c) if c.eq_ignore_ascii_case(MDN_SENT) => out.mdn_sent = true,
+            Flag::Custom(c) => {
+                if let Some(r) = invite_reply_of(&c) {
+                    out.invite_reply = Some(r);
+                }
+            }
             _ => {}
         }
     }

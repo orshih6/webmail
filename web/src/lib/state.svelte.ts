@@ -10,7 +10,8 @@ export const brand = $state<PublicConfig>({
 	version: '',
 	license: 'AGPL-3.0-only',
 	source_url: 'https://github.com/orshih6/webmail',
-	filters: false
+	filters: false,
+	scheduling: false
 });
 
 /** Page title: "Inbox (3) · Webmail". */

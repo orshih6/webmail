@@ -11,6 +11,8 @@ import type { Filters } from '$lib/api/types/Filters';
 import type { Identity } from '$lib/api/types/Identity';
 import type { IdentityInput } from '$lib/api/types/IdentityInput';
 import type { Prefs } from '$lib/api/types/Prefs';
+import type { Response } from '$lib/api/types/Response';
+import type { ResponseInput } from '$lib/api/types/ResponseInput';
 import type { Vacation } from '$lib/api/types/Vacation';
 import Icon from '$lib/components/Icon.svelte';
 import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
@@ -19,7 +21,7 @@ import { full } from '$lib/format';
 import { askPermission, permission, test as testAlert } from '$lib/notify';
 import { app, applyTheme, brand, fail, pageTitle, toast } from '$lib/state.svelte';
 
-type Tab = 'general' | 'filters' | 'vacation' | 'identities' | 'contacts' | 'about';
+type Tab = 'general' | 'filters' | 'vacation' | 'identities' | 'responses' | 'contacts' | 'about';
 const tab = $derived((page.url.searchParams.get('tab') ?? 'general') as Tab);
 // Filters and the automatic reply need ManageSieve on the server (brand.filters).
 const tabs = $derived<[Tab, string][]>([
@@ -31,6 +33,7 @@ const tabs = $derived<[Tab, string][]>([
 			] as [Tab, string][])
 		: []),
 	['identities', 'Identities'],
+	['responses', 'Saved replies'],
 	['contacts', 'Contacts'],
 	['about', 'About']
 ]);
@@ -324,6 +327,39 @@ async function saveVacation(e: SubmitEvent) {
 	);
 }
 
+// ---- Saved replies ------------------------------------------------------------------------
+let responses = $state<Response[] | null>(null);
+let editingResponse = $state<ResponseInput | null>(null);
+
+async function loadResponses() {
+	try {
+		responses = await api<Response[]>('GET', '/responses');
+	} catch (e) {
+		fail(e);
+	}
+}
+
+async function saveResponse(e: SubmitEvent) {
+	e.preventDefault();
+	if (!editingResponse) return;
+	try {
+		responses = await api<Response[]>('POST', '/responses', editingResponse);
+		editingResponse = null;
+		toast('Saved reply saved');
+	} catch (err) {
+		fail(err);
+	}
+}
+
+async function deleteResponse(r: Response) {
+	if (!confirm(`Delete the saved reply “${r.name}”?`)) return;
+	try {
+		responses = await api<Response[]>('DELETE', `/responses/${r.id}`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
 // ---- Identities -------------------------------------------------------------------------
 let identities = $state<Identity[]>([]);
 let editing = $state<IdentityInput | null>(null);
@@ -392,6 +428,7 @@ const shortcuts: [string, string][] = [
 	['x', 'Select'],
 	['#  or  Delete', 'Delete'],
 	['e', 'Archive'],
+	['b', 'Snooze (in Snoozed: unsnooze)'],
 	['!', 'Junk (in Junk: not junk)'],
 	['/', 'Search'],
 	['Esc', 'Close / clear selection'],
@@ -545,6 +582,7 @@ async function deleteContact(c: Contact) {
 
 $effect(() => {
 	if (tab === 'identities') loadIdentities();
+	if (tab === 'responses') loadResponses();
 	if (tab === 'contacts') {
 		loadContacts();
 		loadGroups();
@@ -790,6 +828,36 @@ $effect(() => {
 						<button class="btn primary" type="submit" disabled={saving}>Save</button>
 					</div>
 				</form>
+			{/if}
+		{:else if tab === 'responses'}
+			<p class="hint">Text you write often. Insert one while writing with the saved-replies button next to Send.</p>
+			{#if !responses}<div aria-busy="true"><Skeleton kind="lines" count={2} /></div>{/if}
+			<ul class="cards">
+				{#each responses ?? [] as r (r.id)}
+					<li>
+						<div class="card-main">
+							<strong>{r.name}</strong>
+							<pre class="sig">{r.text}</pre>
+						</div>
+						<button class="btn" onclick={() => (editingResponse = { id: r.id, name: r.name, text: r.text })}>Edit</button>
+						<button class="icon-btn" aria-label="Delete saved reply {r.name}" onclick={() => deleteResponse(r)}><Icon name="trash" /></button>
+					</li>
+				{:else}
+					{#if responses}<li class="empty">No saved replies yet.</li>{/if}
+				{/each}
+			</ul>
+			{#if editingResponse}
+				<form class="editor" onsubmit={saveResponse}>
+					<h2>{editingResponse.id === null ? 'New saved reply' : 'Edit saved reply'}</h2>
+					<label><span>Name</span><input class="field" bind:value={editingResponse.name} required maxlength="100" placeholder="Thanks, received" /></label>
+					<label><span>Text</span><textarea class="field" rows="6" bind:value={editingResponse.text} required></textarea></label>
+					<div class="row-actions">
+						<button class="btn primary" type="submit">Save</button>
+						<button class="btn" type="button" onclick={() => (editingResponse = null)}>Cancel</button>
+					</div>
+				</form>
+			{:else}
+				<button class="btn" onclick={() => (editingResponse = { id: null, name: '', text: '' })}>+ New saved reply</button>
 			{/if}
 		{:else if tab === 'identities'}
 			<p class="hint">

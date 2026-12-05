@@ -8,6 +8,7 @@ pub mod error;
 pub mod imap;
 pub mod mime;
 pub mod ratelimit;
+pub mod schedule;
 pub mod session;
 pub mod settings;
 pub mod sieve;

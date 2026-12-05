@@ -10,6 +10,7 @@ import type { MessageSummary } from '$lib/api/types/MessageSummary';
 import type { MoveResult } from '$lib/api/types/MoveResult';
 import type { Prefs } from '$lib/api/types/Prefs';
 import type { SearchResults } from '$lib/api/types/SearchResults';
+import type { Snoozed } from '$lib/api/types/Snoozed';
 import type { SortKey } from '$lib/api/types/SortKey';
 import Conversation from '$lib/components/Conversation.svelte';
 import Icon from '$lib/components/Icon.svelte';
@@ -17,7 +18,8 @@ import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import MessageView, { prefetchMessage } from '$lib/components/MessageView.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import { display, shortDate } from '$lib/format';
-import { app, fail, pageTitle, specialPath, toast, undoToast } from '$lib/state.svelte';
+import { laterOptions, when } from '$lib/later';
+import { app, brand, fail, pageTitle, specialPath, toast, undoToast } from '$lib/state.svelte';
 
 // ---- URL is the source of truth: f=folder, m=open uid, q=search, p=page ----------------
 const params = $derived(page.url.searchParams);
@@ -116,7 +118,8 @@ async function load(key: string, showSpinner: boolean) {
 			`/messages?${qs({ folder, q: query, filter, page: pageNo, page_size: app.prefs.page_size, sort: sortKey, order: sortOrder })}`
 		);
 		cache.set(key, res);
-		if (key === listKey()) list = res;
+		// A plain copy of the current key: this may resolve after the page is gone.
+		if (key === shownKey) list = res;
 	} catch (e) {
 		fail(e);
 	} finally {
@@ -125,6 +128,7 @@ async function load(key: string, showSpinner: boolean) {
 	}
 }
 let shownKey = '';
+let shownHitsKey = '';
 const listKey = () =>
 	`${folder}\n${query}\n${filter}\n${pageNo}\n${app.prefs.page_size}\n${sortKey}\n${sortOrder}`;
 
@@ -138,7 +142,7 @@ async function loadAll(key: string) {
 	try {
 		const res = await api<SearchResults>('GET', `/search?${qs({ q: query, filter })}`);
 		hitsCache.set(key, res);
-		if (key === hitsKey()) hits = res;
+		if (key === shownHitsKey) hits = res;
 	} catch (e) {
 		fail(e);
 	} finally {
@@ -170,6 +174,7 @@ $effect(() => {
 	void app.changed;
 	if (allMode) {
 		const key = hitsKey();
+		shownHitsKey = key;
 		hits = hitsCache.get(key) ?? null;
 		loadAll(key);
 		return;
@@ -247,7 +252,10 @@ async function setFlag(flag: FlagName, value: boolean, uids = targets()) {
 	}
 }
 
-async function remove(kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move', to?: string) {
+async function remove(
+	kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move' | 'snooze' | 'unsnooze',
+	to?: string
+) {
 	const uids = targets();
 	if (!uids.length) return;
 	// From Trash (or with no Trash) a delete is permanent: the one action Undo can't reverse.
@@ -268,7 +276,9 @@ async function remove(kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move', 
 		const result =
 			kind === 'move'
 				? await api<MoveResult>('POST', '/messages/move', { folder, uids, to })
-				: await api<MoveResult>('POST', `/messages/${kind}`, { folder, uids });
+				: kind === 'snooze'
+					? await api<MoveResult>('POST', '/messages/snooze', { folder, uids, until: to })
+					: await api<MoveResult>('POST', `/messages/${kind}`, { folder, uids });
 		cache.clear();
 		hitsCache.clear();
 		app.changed++;
@@ -282,8 +292,13 @@ async function remove(kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move', 
 					? `${count} marked as not junk and moved to Inbox`
 					: kind === 'archive'
 						? `${count} archived`
-						: `${count} moved to ${where}`;
-		undoToast(text, folder, result, undoMove);
+						: kind === 'snooze'
+							? `${count} snoozed until ${when(to ?? '')}`
+							: kind === 'unsnooze'
+								? `${count} back in ${where}`
+								: `${count} moved to ${where}`;
+		// A snooze is undone by unsnoozing, so it doesn't come back later as well.
+		undoToast(text, folder, result, kind === 'snooze' ? undoSnooze : undoMove);
 	} catch (e) {
 		if (list && !allMode) {
 			list.messages = snapshot;
@@ -291,6 +306,55 @@ async function remove(kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move', 
 		}
 		fail(e);
 	}
+}
+
+async function undoSnooze(from: string, uids: number[]) {
+	try {
+		await api<MoveResult>('POST', '/messages/unsnooze', { folder: from, uids });
+		cache.clear();
+		app.changed++;
+		toast('Undone');
+	} catch (e) {
+		fail(e);
+	}
+}
+
+// ---- Snooze -------------------------------------------------------------------------------
+const inSnoozed = $derived(/(^|[./])Snoozed$/i.test(folder));
+/** Snoozed folder: when each message comes back (uid → RFC 3339). */
+let snoozedUntil = $state<Record<number, string>>({});
+$effect(() => {
+	void app.changed;
+	if (!inSnoozed || !brand.scheduling) return;
+	const f = folder;
+	api<Snoozed[]>('GET', '/snoozed')
+		.then((rows) => {
+			snoozedUntil = Object.fromEntries(
+				rows.filter((r) => r.folder === f).map((r) => [r.uid, r.until])
+			);
+		})
+		.catch(() => {});
+});
+let snoozePick = $state<string | null>(null);
+const snoozeItems = $derived<MenuItem[]>([
+	{ heading: 'Snooze until' },
+	...laterOptions('snooze').map((o) => ({
+		label: `${o.label} · ${o.detail}`,
+		run: () => remove('snooze', o.at.toISOString())
+	})),
+	'separator',
+	{ label: 'Pick date & time…', run: () => (snoozePick = '') }
+]);
+
+function pickedSnooze(e: SubmitEvent) {
+	e.preventDefault();
+	const at = snoozePick ? new Date(snoozePick) : null;
+	if (!at || Number.isNaN(at.getTime()) || at.getTime() < Date.now() + 60_000) {
+		toast('Pick a time in the future', 'error');
+		return;
+	}
+	snoozePick = null;
+	remove('snooze', at.toISOString());
 }
 
 async function undoMove(from: string, uids: number[], back: string) {
@@ -461,6 +525,11 @@ function onkey(e: KeyboardEvent) {
 		Delete: () => remove('delete'),
 		'!': () => remove(inJunk ? 'notjunk' : 'junk'),
 		e: () => !inArchive && remove('archive'),
+		b: () => {
+			if (!brand.scheduling) return;
+			if (inSnoozed) remove('unsnooze');
+			else document.querySelector<HTMLButtonElement>('.snooze .trigger')?.click();
+		},
 		'/': () => searchEl?.focus(),
 		Escape: () => (selected.size ? selected.clear() : nav({ m: null }))
 	};
@@ -490,6 +559,13 @@ function onkey(e: KeyboardEvent) {
 				</select>
 				{#if !inArchive}
 					<button class="icon-btn" title="Archive (e)" onclick={() => remove('archive')}><Icon name="archive" /></button>
+				{/if}
+				{#if brand.scheduling}
+					{#if inSnoozed}
+						<button class="icon-btn" title="Unsnooze (b)" onclick={() => remove('unsnooze')}><Icon name="inbox" /></button>
+					{:else}
+						<span class="snooze"><Menu label="Snooze (b)" items={snoozeItems}>{#snippet trigger()}<Icon name="clock" />{/snippet}</Menu></span>
+					{/if}
 				{/if}
 				{#if inJunk}
 					<button class="icon-btn" title="Not junk (!)" onclick={() => remove('notjunk')}><Icon name="notJunk" /></button>
@@ -630,6 +706,7 @@ function onkey(e: KeyboardEvent) {
 								>{r.count}</button
 							>
 						{/if}
+						{#if inSnoozed && snoozedUntil[m.uid]}<span class="until" title="Comes back then"><Icon name="clock" size={12} /> {when(snoozedUntil[m.uid])}</span>{/if}
 						{#if m.has_attachments}<Icon name="clip" size={14} />{/if}
 						{#if m.flags.answered}<Icon name="reply" size={14} />{/if}
 						<button
@@ -706,6 +783,13 @@ function onkey(e: KeyboardEvent) {
 				{#if !inArchive}
 					<button class="icon-btn" title="Archive (e)" onclick={() => remove('archive')}><Icon name="archive" /></button>
 				{/if}
+				{#if brand.scheduling}
+					{#if inSnoozed}
+						<button class="icon-btn" title="Unsnooze (b)" onclick={() => remove('unsnooze')}><Icon name="inbox" /></button>
+					{:else}
+						<span class="snooze"><Menu label="Snooze (b)" items={snoozeItems}>{#snippet trigger()}<Icon name="clock" />{/snippet}</Menu></span>
+					{/if}
+				{/if}
 				{#if inJunk}
 					<button class="btn notjunk" title="Not junk (!)" onclick={() => remove('notjunk')}
 						><Icon name="notJunk" size={16} /> <span>Not junk</span></button
@@ -725,6 +809,22 @@ function onkey(e: KeyboardEvent) {
 					{#snippet trigger()}<Icon name="more" />{/snippet}
 				</Menu>
 			</div>
+			{#if snoozePick !== null}
+				<form class="pick" onsubmit={pickedSnooze}>
+					<label
+						><span>Snooze until</span>
+						<!-- svelte-ignore a11y_autofocus -->
+						<input type="datetime-local" bind:value={snoozePick} required autofocus /></label
+					>
+					<button class="btn primary" type="submit">Snooze</button>
+					<button class="btn" type="button" onclick={() => (snoozePick = null)}>Cancel</button>
+				</form>
+			{/if}
+			{#if inSnoozed && snoozedUntil[openUid]}
+				<div class="snoozed-note">
+					<Icon name="clock" size={15} /> Snoozed until {when(snoozedUntil[openUid])}. It comes back to your Inbox then.
+				</div>
+			{/if}
 			{#key `${folder}/${openUid}`}
 				<Conversation {folder} uid={openUid} />
 				<MessageView {folder} uid={openUid} {onloaded} />
@@ -817,6 +917,47 @@ function onkey(e: KeyboardEvent) {
 	.icon-btn.on,
 	.sort.on :global(.trigger) {
 		color: var(--accent);
+	}
+	.until {
+		display: inline-flex;
+		align-items: center;
+		gap: 3px;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--accent);
+	}
+	.snoozed-note {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 8px 24px;
+		font-size: 13px;
+		color: var(--text-soft);
+		background: var(--accent-soft);
+	}
+	.pick {
+		display: flex;
+		align-items: flex-end;
+		flex-wrap: wrap;
+		gap: 8px;
+		padding: 10px 16px;
+		border-bottom: 1px solid var(--border);
+		background: var(--bg-soft);
+	}
+	.pick label {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 13px;
+		color: var(--text-soft);
+	}
+	.pick input {
+		height: 34px;
+		padding: 0 8px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg);
+		color: var(--text);
 	}
 	.notjunk {
 		height: 32px;

@@ -705,3 +705,217 @@ pub async fn mark_folder_read(
     c.release();
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// Sends the read receipt the sender asked for, or declines; either way it is never asked
+/// again (`$MDNSent`).
+pub async fn receipt(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(r): Json<crate::types::ReceiptRequest>,
+) -> AppResult<StatusCode> {
+    let mut c = st.pool.get(&auth).await?;
+    ops::select(c.s(), &r.folder).await?;
+    let (raw, flags) = ops::raw(c.s(), r.uid, true).await?;
+    c.release();
+    if flags.mdn_sent {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if r.send {
+        let bytes = {
+            let m = mail_parser::MessageParser::new()
+                .parse(&raw)
+                .ok_or(AppError::NotFound)?;
+            let to = mime::receipt_to(&m).ok_or_else(|| {
+                AppError::BadRequest("this message didn't ask for a read receipt".into())
+            })?;
+            (
+                to.clone(),
+                mime::mdn(&m, &auth.email, &to, &st.config.app_name),
+            )
+        };
+        crate::compose::send_raw(
+            st.pool.config(),
+            &auth.email,
+            &auth.password,
+            None,
+            &[bytes.0],
+            &bytes.1,
+        )
+        .await?;
+    }
+    let mut c = st.pool.get(&auth).await?;
+    ops::select(c.s(), &r.folder).await?;
+    ops::set_flag(c.s(), &[r.uid], ops::MDN_SENT, true).await?;
+    c.release();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn invite_of(
+    st: &AppState,
+    auth: &Auth,
+    folder: &str,
+    uid: u32,
+) -> AppResult<(String, Option<String>)> {
+    let mut c = st.pool.get(auth).await?;
+    ops::select(c.s(), folder).await?;
+    let (raw, _) = ops::raw(c.s(), uid, true).await?;
+    c.release();
+    let m = mail_parser::MessageParser::new()
+        .parse(&raw)
+        .ok_or(AppError::NotFound)?;
+    let cal = mime::calendar(&m).ok_or(AppError::NotFound)?;
+    Ok((cal, m.message_id().map(str::to_owned)))
+}
+
+/// Answers an invitation: a METHOD:REPLY to the organizer, and a keyword on the message
+/// that remembers the answer.
+pub async fn invite_reply(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(r): Json<crate::types::InviteReplyRequest>,
+) -> AppResult<StatusCode> {
+    use lettre::message::{Mailbox, MultiPart, SinglePart, header::ContentType};
+    let (cal, message_id) = invite_of(&st, &auth, &r.folder, r.uid).await?;
+    let p = mime::ical::parse(&cal).ok_or(AppError::NotFound)?;
+    let inv = &p.invite;
+    if inv.method != "REQUEST" || inv.cancelled {
+        return Err(AppError::BadRequest(
+            "this isn't an invitation you can answer".into(),
+        ));
+    }
+    let organizer = inv
+        .organizer
+        .as_ref()
+        .ok_or_else(|| AppError::BadRequest("the invitation has no organizer".into()))?;
+    let name = settings::identity_for_send(&st.db, &auth.email, None)
+        .await?
+        .name;
+    let me = crate::types::Address {
+        name: (!name.is_empty()).then_some(name.clone()),
+        email: auth.email.clone(),
+    };
+    let now = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let ics = mime::ical::reply(&p, &me, r.reply, &st.config.app_name, &now);
+    let (word, verb) = match r.reply {
+        crate::types::InviteReply::Accepted => ("Accepted", "accepted"),
+        crate::types::InviteReply::Tentative => ("Tentative", "tentatively accepted"),
+        crate::types::InviteReply::Declined => ("Declined", "declined"),
+    };
+    let who = if name.is_empty() {
+        auth.email.clone()
+    } else {
+        name.clone()
+    };
+    let bad = |e: &dyn std::fmt::Display| AppError::BadRequest(e.to_string());
+    let from: Mailbox = Mailbox::new(me.name.clone(), auth.email.parse().map_err(|e| bad(&e))?);
+    let to: Mailbox = Mailbox::new(
+        organizer.name.clone(),
+        organizer.email.parse().map_err(|e| bad(&e))?,
+    );
+    let mut b = lettre::Message::builder()
+        .from(from)
+        .to(to)
+        .subject(format!("{word}: {}", inv.summary))
+        .user_agent(st.config.app_name.clone());
+    if let Some(id) = &message_id {
+        b = b
+            .in_reply_to(format!("<{id}>"))
+            .references(format!("<{id}>"));
+    }
+    let calendar =
+        ContentType::parse("text/calendar; charset=utf-8; method=REPLY").map_err(|e| bad(&e))?;
+    let msg = b
+        .multipart(
+            MultiPart::alternative()
+                .singlepart(SinglePart::plain(format!(
+                    "{who} has {verb} the invitation: {}\n",
+                    inv.summary
+                )))
+                .singlepart(SinglePart::builder().header(calendar).body(ics)),
+        )
+        .map_err(|e| bad(&e))?;
+    crate::compose::send(st.pool.config(), &auth.email, &auth.password, &msg).await?;
+
+    let mut c = st.pool.get(&auth).await?;
+    ops::select(c.s(), &r.folder).await?;
+    for other in [
+        crate::types::InviteReply::Accepted,
+        crate::types::InviteReply::Tentative,
+        crate::types::InviteReply::Declined,
+    ] {
+        if other != r.reply {
+            let _ = ops::set_flag(c.s(), &[r.uid], ops::invite_keyword(other), false).await;
+        }
+    }
+    ops::set_flag(c.s(), &[r.uid], ops::invite_keyword(r.reply), true).await?;
+    c.release();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct RefQuery {
+    folder: String,
+    uid: u32,
+}
+
+/// The invitation as an .ics file, to add to any calendar app.
+pub async fn invite_ics(
+    State(st): State<AppState>,
+    auth: Auth,
+    Query(q): Query<RefQuery>,
+) -> AppResult<Response> {
+    let (cal, _) = invite_of(&st, &auth, &q.folder, q.uid).await?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, disposition("invite.ics"))
+        .header(header::CONTENT_SECURITY_POLICY, SANDBOX_CSP)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(cal))
+        .map_err(|e| anyhow::anyhow!(e))?)
+}
+
+/// Every attachment of the message in one zip, named after the subject.
+pub async fn zip(
+    State(st): State<AppState>,
+    auth: Auth,
+    Query(q): Query<RefQuery>,
+) -> AppResult<Response> {
+    let mut c = st.pool.get(&auth).await?;
+    ops::select(c.s(), &q.folder).await?;
+    let (raw, _) = ops::raw(c.s(), q.uid, true).await?;
+    c.release();
+    let (zip, subject) = tokio::task::spawn_blocking(move || {
+        let subject = mail_parser::MessageParser::new()
+            .parse_headers(&raw)
+            .and_then(|m| m.subject().map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "attachments".into());
+        (mime::attachments_zip(&raw), subject)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!(e))?;
+    let zip = zip.ok_or(AppError::NotFound)?;
+    let name: String = subject
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(80)
+        .collect();
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            disposition(&format!("{}.zip", name.trim())),
+        )
+        .header(header::CONTENT_SECURITY_POLICY, SANDBOX_CSP)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(zip))
+        .map_err(|e| anyhow::anyhow!(e))?)
+}

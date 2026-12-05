@@ -9,15 +9,20 @@ import type { DraftSaved } from '$lib/api/types/DraftSaved';
 import type { Identity } from '$lib/api/types/Identity';
 import type { MessageDetail } from '$lib/api/types/MessageDetail';
 import type { MessageRef } from '$lib/api/types/MessageRef';
+import type { Response } from '$lib/api/types/Response';
+import type { Scheduled } from '$lib/api/types/Scheduled';
 import type { Upload } from '$lib/api/types/Upload';
 import Icon from '$lib/components/Icon.svelte';
+import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import RecipientInput from '$lib/components/RecipientInput.svelte';
 import RichEditor, { textToHtml } from '$lib/components/RichEditor.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import Spinner from '$lib/components/Spinner.svelte';
 import { display, folderUrl, fullList, longDate, size } from '$lib/format';
+import { laterOptions, when } from '$lib/later';
 import {
 	app,
+	brand,
 	type ComposeBackup,
 	clearComposeBackup,
 	fail,
@@ -40,6 +45,11 @@ let to = $state(page.url.searchParams.get('to') ?? '');
 let cc = $state('');
 let bcc = $state('');
 let showCc = $state(false);
+/** Ask the recipient for a read receipt. */
+let receipt = $state(false);
+let responses = $state<Response[]>([]);
+/** "Pick date & time" for send later: the datetime-local value while it is open. */
+let picking = $state<string | null>(null);
 let subject = $state('');
 let text = $state('');
 let uploads = $state<Upload[]>([]);
@@ -339,8 +349,105 @@ function request(): ComposeRequest {
 		reply_of: (mode === 'reply' || mode === 'all') && source ? source : null,
 		forward_of: mode === 'forward' && source ? source : null,
 		draft,
-		identity: identityId ? Number(identityId) : null
+		identity: identityId ? Number(identityId) : null,
+		receipt,
+		send_at: null
 	};
+}
+
+// ---- Saved replies ------------------------------------------------------------------------
+$effect(() => {
+	api<Response[]>('GET', '/responses')
+		.then((r) => (responses = r))
+		.catch(() => {});
+});
+
+function insertResponse(r: Response) {
+	dirty = true;
+	if (rich) {
+		editor?.insertText(r.text);
+		return;
+	}
+	const el = bodyEl;
+	if (!el) return;
+	// The textarea keeps its selection while a menu has focus.
+	el.focus();
+	el.setRangeText(r.text, el.selectionStart, el.selectionEnd, 'end');
+	text = el.value;
+}
+
+const responseItems = $derived<MenuItem[]>([
+	...(responses.length
+		? [
+				{ heading: 'Insert a saved reply' } as MenuItem,
+				...responses.map((r) => ({ label: r.name, run: () => insertResponse(r) }))
+			]
+		: [{ heading: 'No saved replies yet' } as MenuItem]),
+	'separator',
+	{
+		label: 'Manage saved replies…',
+		run: () => window.open('/mail/settings?tab=responses', '_blank', 'noopener')
+	}
+]);
+
+// ---- Send later ---------------------------------------------------------------------------
+const scheduleItems = $derived<MenuItem[]>([
+	{ heading: 'Schedule send' },
+	...laterOptions('send').map((o) => ({
+		label: `${o.label} · ${o.detail}`,
+		run: () => sendLater(o.at)
+	})),
+	'separator',
+	{ label: 'Pick date & time…', run: () => (picking = '') }
+]);
+
+async function sendLater(at: Date) {
+	if (sending) return;
+	if (!to.trim() && !cc.trim() && !bcc.trim()) {
+		toast('Add at least one recipient', 'error');
+		toEl?.focus();
+		return;
+	}
+	sending = true;
+	try {
+		const s = await api<Scheduled>('POST', '/send', { ...request(), send_at: at.toISOString() });
+		dirty = false;
+		clearComposeBackup();
+		toast(`Scheduled for ${when(s.send_at)}`, 'info', {
+			label: 'Undo',
+			run: async () => {
+				try {
+					const back = await api<{ draft: { folder: string; uid: number } | null }>(
+						'POST',
+						`/scheduled/${s.id}/cancel`
+					);
+					app.changed++;
+					if (back.draft)
+						goto(`/mail/compose?${qs({ mode: 'draft', f: back.draft.folder, m: back.draft.uid })}`);
+				} catch (e) {
+					fail(e);
+				}
+			}
+		});
+		app.changed++;
+		close();
+	} catch (e) {
+		fail(e);
+	} finally {
+		sending = false;
+	}
+}
+
+function pickedLater(e: SubmitEvent) {
+	e.preventDefault();
+	if (!picking) return;
+	const at = new Date(picking);
+	if (Number.isNaN(at.getTime()) || at.getTime() < Date.now() + 60_000) {
+		toast('Pick a time in the future', 'error');
+		return;
+	}
+	picking = null;
+	sendLater(at);
 }
 
 async function send() {
@@ -580,11 +687,32 @@ const title = $derived(
 			</ul>
 		{/if}
 
+		{#if picking !== null}
+			<form class="pick" onsubmit={pickedLater}>
+				<label>
+					<span>Send on</span>
+					<!-- svelte-ignore a11y_autofocus -->
+					<input type="datetime-local" bind:value={picking} required autofocus />
+				</label>
+				<button class="btn primary" type="submit">Schedule</button>
+				<button class="btn" type="button" onclick={() => (picking = null)}>Cancel</button>
+			</form>
+		{/if}
+
 		<div class="actions">
-			<button class="btn primary" onclick={send} disabled={sending || uploading > 0}>
-				{#if sending}<Spinner />{:else}<Icon name="send" size={16} />{/if}
-				{sending ? 'Sending…' : 'Send'}
-			</button>
+			<span class="send-group">
+				<button class="btn primary send" onclick={send} disabled={sending || uploading > 0}>
+					{#if sending}<Spinner />{:else}<Icon name="send" size={16} />{/if}
+					{sending ? 'Sending…' : 'Send'}
+				</button>
+				{#if brand.scheduling}
+					<span class="later">
+						<Menu label="Schedule send" items={scheduleItems} align="left" up>
+							{#snippet trigger()}<Icon name="clock" size={16} />{/snippet}
+						</Menu>
+					</span>
+				{/if}
+			</span>
 			<label class="btn attach">
 				<Icon name="clip" size={16} /> Attach
 				<input type="file" multiple class="sr-only" onchange={(e) => addFiles(e.currentTarget.files)} />
@@ -593,6 +721,14 @@ const title = $derived(
 			<button class="btn format" onclick={toggleRich} aria-pressed={rich} title="Switch between plain and rich text">
 				{rich ? 'Plain text' : 'Rich text'}
 			</button>
+			<span class="replies">
+				<Menu label="Saved replies" items={responseItems} align="left" up>
+					{#snippet trigger()}<Icon name="quote" size={16} />{/snippet}
+				</Menu>
+			</span>
+			<label class="opt" title="Ask the recipient to confirm they opened it">
+				<input type="checkbox" bind:checked={receipt} /> Read receipt
+			</label>
 			<span class="hint">⌘/Ctrl + Enter to send</span>
 		</div>
 	{/if}
@@ -754,6 +890,54 @@ const title = $derived(
 	.attach {
 		cursor: pointer;
 	}
+	.send-group {
+		display: inline-flex;
+	}
+	.send-group .later :global(.trigger) {
+		height: 36px;
+		width: 32px;
+		border-radius: 0 var(--radius) var(--radius) 0;
+		background: var(--accent);
+		color: var(--accent-text);
+		border-left: 1px solid rgb(255 255 255 / 0.35);
+	}
+	.send-group:has(.later) .send {
+		border-top-right-radius: 0;
+		border-bottom-right-radius: 0;
+	}
+	.opt {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 13px;
+		color: var(--text-soft);
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.pick {
+		display: flex;
+		align-items: flex-end;
+		flex-wrap: wrap;
+		gap: 8px;
+		padding: 10px 18px;
+		border-top: 1px solid var(--border);
+		background: var(--bg-soft);
+	}
+	.pick label {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 13px;
+		color: var(--text-soft);
+	}
+	.pick input {
+		height: 34px;
+		padding: 0 8px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg);
+		color: var(--text);
+	}
 	.hint {
 		margin-left: auto;
 		font-size: 12px;
@@ -762,6 +946,9 @@ const title = $derived(
 	@media (max-width: 760px) {
 		.hint {
 			display: none;
+		}
+		.actions {
+			flex-wrap: wrap;
 		}
 	}
 </style>

@@ -43,6 +43,26 @@ export function textToHtml(text: string): string {
 		return el?.innerText.replace(/ /g, ' ').trimEnd() ?? '';
 	}
 
+// Where the caret was last inside the editor: a menu click takes focus away from it.
+let caret: Range | null = null;
+function keepCaret() {
+	const s = getSelection();
+	if (s?.rangeCount && el?.contains(s.anchorNode)) caret = s.getRangeAt(0).cloneRange();
+}
+
+/** Inserts plain text where the caret was (at the top if it never was in the editor). */
+export function insertText(t: string) {
+	if (!el) return;
+	el.focus();
+	const sel = getSelection();
+	if (caret && el.contains(caret.startContainer)) {
+		sel?.removeAllRanges();
+		sel?.addRange(caret);
+	} else focus();
+	document.execCommand('insertText', false, t);
+	keepCaret();
+}
+
 /** Focus with the caret at the very top — above any signature or quoted text. */
 export function focus() {
 	if (!el) return;
@@ -175,6 +195,9 @@ export function focus() {
 		aria-label="Message"
 		tabindex="0"
 		oninput={sync}
+		onkeyup={keepCaret}
+		onmouseup={keepCaret}
+		onblur={keepCaret}
 		{onpaste}
 		{ondrop}
 		{onkeydown}

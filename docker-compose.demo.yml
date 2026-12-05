@@ -26,6 +26,8 @@ services:
       IMAP_HOST: mail
       SMTP_HOST: mail
       SIEVE_HOST: mail # filters and out-of-office
+      # Demo only: a fixed key for send later / snooze. Generate your own for real use.
+      SCHEDULE_KEY: ZGVtby1vbmx5LXNjaGVkdWxlLWtleS0zMi1ieXRlcyE=
       APP_NAME: Webmail (demo)
       # Demo only: the test mail server's certificate is self-signed, and the demo runs on
       # plain http. Never set these two in a real deployment.

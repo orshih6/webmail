@@ -12,7 +12,7 @@ use crate::{
     settings,
     types::{
         Contact, ContactGroup, ContactGroupInput, ContactInput, GroupMembersRequest, Identity,
-        IdentityInput, Prefs, Suggestion,
+        IdentityInput, Prefs, Response, ResponseInput, Suggestion,
     },
 };
 
@@ -126,5 +126,29 @@ pub async fn group_members(
 ) -> AppResult<Json<ContactGroup>> {
     Ok(Json(
         settings::group_members(&st.db, &auth.email, id, &r.contacts, r.add).await?,
+    ))
+}
+
+pub async fn responses(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Response>>> {
+    Ok(Json(settings::responses(&st.db, &auth.email).await?))
+}
+
+pub async fn save_response(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(r): Json<ResponseInput>,
+) -> AppResult<Json<Vec<Response>>> {
+    Ok(Json(
+        settings::save_response(&st.db, &auth.email, &r).await?,
+    ))
+}
+
+pub async fn delete_response(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Vec<Response>>> {
+    Ok(Json(
+        settings::delete_response(&st.db, &auth.email, id).await?,
     ))
 }

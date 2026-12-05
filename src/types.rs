@@ -45,6 +45,52 @@ pub struct Flags {
     pub answered: bool,
     pub forwarded: bool,
     pub draft: bool,
+    /// A read receipt was sent or declined (`$MDNSent`, RFC 3503): never ask again.
+    #[serde(default)]
+    pub mdn_sent: bool,
+    /// How the user answered the calendar invitation in this message, if they did.
+    #[serde(default)]
+    pub invite_reply: Option<InviteReply>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum InviteReply {
+    Accepted,
+    Tentative,
+    Declined,
+}
+
+/// A calendar invitation (iMIP, RFC 6047) found in a message.
+#[derive(Serialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct Invite {
+    /// REQUEST (an invitation), CANCEL, REPLY, PUBLISH…
+    pub method: String,
+    pub summary: String,
+    pub location: Option<String>,
+    pub description: Option<String>,
+    /// RFC 3339 with offset when the time is absolute (UTC); "YYYY-MM-DDTHH:MM:SS" in `tz`
+    /// otherwise; "YYYY-MM-DD" for all-day events.
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub all_day: bool,
+    /// The TZID the times are in, when they are neither UTC nor floating.
+    pub tz: Option<String>,
+    pub organizer: Option<Address>,
+    pub attendees: Vec<Attendee>,
+    /// The event was cancelled (METHOD:CANCEL or STATUS:CANCELLED).
+    pub cancelled: bool,
+}
+
+#[derive(Serialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct Attendee {
+    pub name: Option<String>,
+    pub email: String,
+    /// NEEDS-ACTION, ACCEPTED, TENTATIVE, DECLINED…
+    pub status: String,
 }
 
 #[derive(Serialize, TS, Clone, Debug)]
@@ -110,6 +156,9 @@ pub struct MessageDetail {
     /// True when remote images were stripped; re-request with `images=1` to allow them.
     pub remote_images_blocked: bool,
     pub attachments: Vec<Attachment>,
+    /// Where the sender wants a read receipt sent (Disposition-Notification-To), if anywhere.
+    pub receipt_to: Option<String>,
+    pub invite: Option<Invite>,
 }
 
 /// Mailbox storage from the server's QUOTA extension (RFC 2087/9208), in bytes.
@@ -228,6 +277,12 @@ pub struct ComposeRequest {
     #[serde(default)]
     #[ts(type = "number | null")]
     pub identity: Option<i64>,
+    /// Ask for a read receipt (Disposition-Notification-To: the sender).
+    #[serde(default)]
+    pub receipt: bool,
+    /// Send later: RFC 3339. Absent sends now.
+    #[serde(default)]
+    pub send_at: Option<String>,
 }
 
 #[derive(Serialize, TS, Debug)]
@@ -538,6 +593,77 @@ pub struct PublicConfig {
     pub source_url: String,
     /// Mail filters and the automatic reply are available (ManageSieve is configured).
     pub filters: bool,
+    /// Send later and snooze are available (SCHEDULE_KEY is set).
+    pub scheduling: bool,
+}
+
+/// A saved reply ("canned response") to insert while writing.
+#[derive(Serialize, TS, Clone, Debug)]
+#[ts(export)]
+pub struct Response {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct ResponseInput {
+    #[ts(type = "number | null")]
+    pub id: Option<i64>,
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct ReceiptRequest {
+    pub folder: String,
+    pub uid: u32,
+    /// True sends the receipt; false declines (it is never asked again either way).
+    pub send: bool,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct InviteReplyRequest {
+    pub folder: String,
+    pub uid: u32,
+    pub reply: InviteReply,
+}
+
+/// A message waiting to be sent later.
+#[derive(Serialize, TS, Clone, Debug)]
+#[ts(export)]
+pub struct Scheduled {
+    #[ts(type = "number")]
+    pub id: i64,
+    /// RFC 3339.
+    pub send_at: String,
+    pub subject: String,
+    pub to: Vec<Address>,
+    /// Set when sending failed for good; the message stays here until the user acts.
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct SnoozeRequest {
+    pub folder: String,
+    pub uids: Vec<u32>,
+    /// RFC 3339.
+    pub until: String,
+}
+
+/// A snoozed message, as it sits in the Snoozed folder.
+#[derive(Serialize, TS, Clone, Debug)]
+#[ts(export)]
+pub struct Snoozed {
+    pub folder: String,
+    pub uid: u32,
+    /// RFC 3339.
+    pub until: String,
 }
 
 #[derive(Deserialize, TS, Debug)]

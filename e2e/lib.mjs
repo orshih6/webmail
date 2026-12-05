@@ -89,6 +89,10 @@ export async function resetAccount(email, password) {
   for (const i of await api('GET', '/api/identities')) if (i.id !== null) await api('DELETE', `/api/identities/${i.id}`);
   for (const c of await api('GET', '/api/contacts')) await api('DELETE', `/api/contacts/${c.id}`);
   for (const g of await api('GET', '/api/groups')) await api('DELETE', `/api/groups/${g.id}`);
+  for (const r of await api('GET', '/api/responses')) await api('DELETE', `/api/responses/${r.id}`);
+  const config = await (await fetch(`${BASE}/api/config`)).json();
+  if (config.scheduling)
+    for (const s of await api('GET', '/api/scheduled')) await api('POST', `/api/scheduled/${s.id}/cancel`);
   if ((await (await fetch(`${BASE}/api/config`)).json()).filters)
     await api('POST', '/api/filters', {
       filters: [],

@@ -30,4 +30,12 @@ inline_uploads: Array<string>,
 /**
  * Sender name / Reply-To come from this identity; `None` uses the default.
  */
-identity: number | null, };
+identity: number | null, 
+/**
+ * Ask for a read receipt (Disposition-Notification-To: the sender).
+ */
+receipt: boolean, 
+/**
+ * Send later: RFC 3339. Absent sends now.
+ */
+send_at: string | null, };

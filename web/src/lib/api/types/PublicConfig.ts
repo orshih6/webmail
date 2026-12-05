@@ -8,4 +8,8 @@ source_url: string,
 /**
  * Mail filters and the automatic reply are available (ManageSieve is configured).
  */
-filters: boolean, };
+filters: boolean, 
+/**
+ * Send later and snooze are available (SCHEDULE_KEY is set).
+ */
+scheduling: boolean, };

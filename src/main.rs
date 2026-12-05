@@ -21,6 +21,7 @@ async fn main() -> Result<()> {
 
     let state = AppState::new(config, db);
     state.spawn_sweeper();
+    webmail::schedule::spawn(state.clone());
     axum::serve(listener, app(state))
         .with_graceful_shutdown(shutdown())
         .await?;

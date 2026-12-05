@@ -50,6 +50,11 @@ result — CI fails if it is stale. Never edit those files by hand.
 - **Auth is IMAP LOGIN**, as in Roundcube. There is no user table; a session holds the
   address and the password encrypted with a per-session key that exists only in the
   cookie (`src/session.rs`). Never log or return the password.
+- **The one exception: send later and snooze** (`src/schedule.rs`, owner's decision
+  2026-12-05, Roundcube's own trade). While an account has a scheduled send or a snooze
+  pending, its password is kept in `stored_credentials`, encrypted under SCHEDULE_KEY
+  (env, never in the database), and deleted by `forget_if_idle` as soon as nothing is
+  pending. No other feature may read it. Unset SCHEDULE_KEY hides both features.
 - **IMAP connections are per user, not per session** (`Auth::ukey`): Dovecot allows 10
   connections per user+IP and every webmail request comes from one IP. Never open a
   connection outside `imap::Pool` / the IDLE watcher.
@@ -61,6 +66,11 @@ result — CI fails if it is stale. Never edit those files by hand.
   Roundcube output). Anything the editor can't represent becomes a `raw` filter and is
   written back as it was: saving must never drop a rule another program wrote. Flag
   actions are written before `fileinto`/`redirect` (they take the flags set before them).
+- **Read receipts** (`$MDNSent`) are only sent when the user clicks, to the single address
+  in Disposition-Notification-To, from the null sender (`MAIL FROM:<>`); declining sets
+  the same flag, so nobody is asked twice.
+- **Quoted text folds with `<details>`** added after sanitizing (`sanitize::collapse_quotes`):
+  it needs no script, so the message frame keeps its sandbox.
 - **Contact groups** hold only the owner's saved contacts; membership changes check both
   the group and each contact against `owner`.
 - **Message HTML is hostile.** It is sanitized server-side (ammonia) *and* rendered only

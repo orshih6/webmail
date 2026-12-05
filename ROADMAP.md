@@ -9,7 +9,7 @@ issue first for anything large.
 - **Translations.** The UI is English-only. Extract strings and add a locale switch
   (browser default, overridable in Settings).
 - Show calendar invitations (`text/calendar`) readably.
-- Canned responses (saved replies), read receipts, message priority.
+- Message priority, forward as attachment, redirect.
 - Folder subscriptions; vCard import/export.
 
 ## Later
@@ -35,3 +35,5 @@ issue first for anything large.
 - Filters and out-of-office over ManageSieve (Roundcube-compatible scripts), sort orders,
   Archive and Not junk (`$Junk`/`$NotJunk` keywords for spam training), quota, new-mail
   desktop notifications and sound, contact groups.
+- Saved replies, read receipts (ask and answer), calendar invitations (show, answer,
+  add to calendar), folded quotes, download all attachments, send later, snooze.

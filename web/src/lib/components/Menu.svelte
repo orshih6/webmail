@@ -12,8 +12,15 @@ let {
 	items,
 	label,
 	trigger,
-	align = 'right'
-}: { items: MenuItem[]; label: string; trigger: Snippet; align?: 'left' | 'right' } = $props();
+	align = 'right',
+	up = false
+}: {
+	items: MenuItem[];
+	label: string;
+	trigger: Snippet;
+	align?: 'left' | 'right';
+	up?: boolean;
+} = $props();
 
 let open = $state(false);
 let root = $state<HTMLElement>();
@@ -54,7 +61,7 @@ function onkeydown(e: KeyboardEvent) {
 		}}>{@render trigger()}</button
 	>
 	{#if open}
-		<div class="pop" class:left={align === 'left'} role="menu">
+		<div class="pop" class:left={align === 'left'} class:up role="menu">
 			{#each items as item, i (i)}
 				{#if item === 'separator'}
 					<hr />
@@ -94,6 +101,10 @@ function onkeydown(e: KeyboardEvent) {
 		border-radius: var(--radius);
 		background: var(--bg);
 		box-shadow: var(--shadow);
+	}
+	.pop.up {
+		top: auto;
+		bottom: calc(100% + 4px);
 	}
 	.pop.left {
 		right: auto;

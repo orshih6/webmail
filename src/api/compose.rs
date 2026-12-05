@@ -167,7 +167,77 @@ pub async fn send(
     State(st): State<AppState>,
     auth: Auth,
     Json(req): Json<ComposeRequest>,
-) -> AppResult<StatusCode> {
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    if req.send_at.is_some() {
+        return Ok(Json(schedule_send(&st, &auth, &req).await?).into_response());
+    }
+    send_now(st, auth, req)
+        .await
+        .map(IntoResponse::into_response)
+}
+
+/// Send later: the message is built now (dated for when it goes out) and kept until then.
+async fn schedule_send(
+    st: &AppState,
+    auth: &Auth,
+    req: &ComposeRequest,
+) -> AppResult<crate::types::Scheduled> {
+    let send_at = super::schedule::future(req.send_at.as_deref().unwrap_or_default())?;
+    if st.config.schedule_key.is_none() {
+        return Err(AppError::BadRequest("send later is not set up here".into()));
+    }
+    let mut c = st.pool.get(auth).await?;
+    let files = gather_files(st, auth, &mut c, req).await?;
+    let out = build(st, auth, req, &files, true).await?;
+    c.release();
+    let envelope_to = out
+        .wire
+        .envelope()
+        .to()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let recipients = out
+        .recipients
+        .iter()
+        .map(|(n, e)| crate::types::Address {
+            name: (!n.is_empty()).then(|| n.clone()),
+            email: e.clone(),
+        })
+        .collect();
+    let id = crate::schedule::add_send(
+        st,
+        auth,
+        crate::schedule::NewSend {
+            send_at,
+            subject: req.subject.trim(),
+            recipients,
+            envelope_to,
+            wire: out.wire.formatted(),
+            stored: &out.stored,
+            reply_of: req.reply_of.as_ref().map(Into::into),
+            forward_of: req.forward_of.as_ref().map(Into::into),
+        },
+    )
+    .await?;
+    // It is safe in the database now: the draft and uploads can go.
+    if let Some(d) = &req.draft {
+        let mut c = st.pool.get(auth).await?;
+        ops::select(c.s(), &d.folder).await?;
+        ops::expunge(c.s(), &[d.uid]).await?;
+        c.release();
+    }
+    settings::collect_recipients(&st.db, &auth.email, &out.recipients).await;
+    sqlx::query("DELETE FROM uploads WHERE session_hash = $1 AND id = ANY($2)")
+        .bind(&auth.id_hash)
+        .bind(used_uploads(req))
+        .execute(&st.db)
+        .await?;
+    super::schedule::get_one(st, auth, id).await
+}
+
+async fn send_now(st: AppState, auth: Auth, req: ComposeRequest) -> AppResult<StatusCode> {
     let mut c = st.pool.get(&auth).await?;
     let files = gather_files(&st, &auth, &mut c, &req).await?;
     let out = build(&st, &auth, &req, &files, true).await?;

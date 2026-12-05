@@ -39,6 +39,8 @@ import type { MessageDetail } from '$lib/api/types/MessageDetail';
 import { display, fullList, linkify, longDate, size } from '$lib/format';
 import { app, fail, toast } from '$lib/state.svelte';
 import type { Prefs } from '$lib/api/types/Prefs';
+import type { Invite } from '$lib/api/types/Invite';
+import type { InviteReply } from '$lib/api/types/InviteReply';
 import Icon from './Icon.svelte';
 import Skeleton from './Skeleton.svelte';
 
@@ -137,6 +139,137 @@ async function trustSender() {
 	}
 }
 
+// ---- Read receipts ------------------------------------------------------------------------
+/** Ask only in mail others sent (not your own Sent/Drafts copies), and only once. */
+const askReceipt = $derived.by(() => {
+	if (!detail?.receipt_to || detail.flags.mdn_sent) return false;
+	const special = app.folders.find((f) => f.path === folder)?.special;
+	return special !== 'sent' && special !== 'drafts';
+});
+let receiptBusy = $state(false);
+
+async function answerReceipt(send: boolean) {
+	if (!detail) return;
+	receiptBusy = true;
+	try {
+		await api('POST', '/messages/receipt', { folder, uid, send });
+		detail.flags.mdn_sent = true;
+		if (send) toast(`Read receipt sent to ${detail.receipt_to}`);
+	} catch (e) {
+		fail(e);
+	} finally {
+		receiptBusy = false;
+	}
+}
+
+// ---- Calendar invitations -----------------------------------------------------------------
+/** A wall-clock time in an IANA zone → the instant (two passes settle DST edges). */
+function zoned(naive: string, tz: string): Date | null {
+	const m = naive.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})$/);
+	if (!m) return null;
+	const want = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+	let fmt: Intl.DateTimeFormat;
+	try {
+		fmt = new Intl.DateTimeFormat('en-US', {
+			timeZone: tz,
+			hourCycle: 'h23',
+			year: 'numeric',
+			month: '2-digit',
+			day: '2-digit',
+			hour: '2-digit',
+			minute: '2-digit',
+			second: '2-digit'
+		});
+	} catch {
+		return null; // not an IANA name (Outlook's "… Standard Time")
+	}
+	const offset = (t: number) => {
+		const p = Object.fromEntries(fmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+		return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - t;
+	};
+	let t = want - offset(want);
+	t = want - offset(t);
+	return new Date(t);
+}
+
+function eventTime(i: Invite): string {
+	if (!i.start) return '';
+	if (i.all_day) {
+		const d = (s: string) => new Date(`${s}T00:00`);
+		const first = d(i.start);
+		// DTEND of an all-day event is the day after the last one.
+		const last = i.end ? new Date(d(i.end).getTime() - 86_400_000) : first;
+		const fmt = (x: Date) => x.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+		return last > first ? `${fmt(first)} – ${fmt(last)} (all day)` : `${fmt(first)} (all day)`;
+	}
+	const toDate = (s: string) =>
+		s.endsWith('Z') ? new Date(s) : i.tz ? zoned(s, i.tz) : new Date(s);
+	const start = toDate(i.start);
+	if (!start) return `${i.start.replace('T', ' ')} (${i.tz})`;
+	const end = i.end ? toDate(i.end) : null;
+	const day = start.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+	const t = (d: Date) => d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+	const sameDay = end && end.toDateString() === start.toDateString();
+	return end ? (sameDay ? `${day}, ${t(start)} – ${t(end)}` : `${day}, ${t(start)} – ${end.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`) : `${day}, ${t(start)}`;
+}
+
+const canAnswer = $derived(
+	!!detail?.invite &&
+		detail.invite.method === 'REQUEST' &&
+		!detail.invite.cancelled &&
+		detail.invite.organizer?.email.toLowerCase() !== app.email.toLowerCase()
+);
+let answering = $state<InviteReply | null>(null);
+
+async function answer(reply: InviteReply) {
+	if (!detail) return;
+	answering = reply;
+	try {
+		await api('POST', '/messages/invite', { folder, uid, reply });
+		detail.flags.invite_reply = reply;
+		const words = { accepted: 'Accepted', tentative: 'Answered “maybe”', declined: 'Declined' };
+		toast(`${words[reply]} — ${display(detail.invite?.organizer ?? null) || 'the organizer'} was told`);
+	} catch (e) {
+		fail(e);
+	} finally {
+		answering = null;
+	}
+}
+
+const replyWords: Record<string, string> = {
+	ACCEPTED: 'accepted',
+	TENTATIVE: 'answered maybe to',
+	DECLINED: 'declined'
+};
+
+// ---- Plain text with long quotes folded --------------------------------------------------
+type Segment = { quote: boolean; text: string };
+/** Runs of 4+ quoted lines (">") fold behind "Show quoted text", as in Roundcube. */
+const segments = $derived.by<Segment[]>(() => {
+	const lines = (detail?.text ?? '').split('\n');
+	const out: Segment[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		let j = i;
+		while (j < lines.length && /^\s*>/.test(lines[j])) j++;
+		if (j - i >= 4) {
+			out.push({ quote: true, text: lines.slice(i, j).join('\n') });
+			i = j;
+			continue;
+		}
+		const k = Math.max(j, i + 1);
+		const prev = out.at(-1);
+		const chunk = lines.slice(i, k).join('\n');
+		if (prev && !prev.quote) prev.text += `\n${chunk}`;
+		else out.push({ quote: false, text: chunk });
+		i = k;
+	}
+	return out;
+});
+
+const zipUrl = $derived(`/api/message/attachments.zip?${qs({ folder, uid })}`);
+const icsUrl = $derived(`/api/message/invite.ics?${qs({ folder, uid })}`);
+
 const attachmentUrl = (index: number, inline = false) =>
 	`/api/attachment?${qs({ folder, uid, index, inline: inline ? 1 : undefined })}`;
 const previewable = (t: string) =>
@@ -186,6 +319,55 @@ const imageAttachments = $derived(
 			</div>
 		{/if}
 
+		{#if askReceipt}
+			<div class="notice receipt" role="region" aria-label="Read receipt request">
+				<Icon name="mailOpen" size={16} />
+				<span class="why">{display(detail.from) || 'The sender'} asked to be told when you open this message.</span>
+				<span class="choices">
+					<button class="link" disabled={receiptBusy} onclick={() => answerReceipt(true)}>Send receipt</button>
+					<span class="sep" aria-hidden="true">·</span>
+					<button class="link" disabled={receiptBusy} onclick={() => answerReceipt(false)}>Don’t send</button>
+				</span>
+			</div>
+		{/if}
+
+		{#if detail.invite}
+			{@const inv = detail.invite}
+			<section class="invite" class:cancelled={inv.cancelled} aria-label="Calendar invitation">
+				<div class="cal-icon" aria-hidden="true"><Icon name="calendar" size={20} /></div>
+				<div class="inv-main">
+					{#if inv.cancelled}<div class="inv-state">This event was cancelled</div>{/if}
+					<strong class="inv-title">{inv.summary}</strong>
+					{#if inv.start}<div>{eventTime(inv)}</div>{/if}
+					{#if inv.location}<div class="sub">{inv.location}</div>{/if}
+					{#if inv.organizer}<div class="sub">Organizer: {display(inv.organizer)}</div>{/if}
+					{#if inv.method === 'REPLY'}
+						{#each inv.attendees as a (a.email)}
+							<div class="sub">{display(a)} {replyWords[a.status] ?? `replied (${a.status.toLowerCase()})`} this invitation</div>
+						{/each}
+					{:else if inv.attendees.length}
+						<div class="sub">{inv.attendees.length} {inv.attendees.length === 1 ? 'guest' : 'guests'}</div>
+					{/if}
+					{#if inv.description}<details class="inv-desc"><summary>Details</summary><p>{inv.description}</p></details>{/if}
+					<div class="inv-actions">
+						{#if canAnswer}
+							<span class="sub">Going?</span>
+							{#each [['accepted', 'Yes'], ['tentative', 'Maybe'], ['declined', 'No']] as [r, label] (r)}
+								<button
+									class="btn small"
+									class:chosen={detail.flags.invite_reply === r}
+									aria-pressed={detail.flags.invite_reply === r}
+									disabled={answering !== null}
+									onclick={() => answer(r as InviteReply)}>{label}</button
+								>
+							{/each}
+						{/if}
+						<a class="btn small" href={icsUrl} download="invite.ics"><Icon name="download" size={14} /> Add to calendar</a>
+					</div>
+				</div>
+			</section>
+		{/if}
+
 		{#if detail.attachments.length}
 			<ul class="attachments" aria-label="Attachments">
 				{#each detail.attachments as a (a.index)}
@@ -198,6 +380,14 @@ const imageAttachments = $derived(
 						</a>
 					</li>
 				{/each}
+				{#if detail.attachments.length > 1}
+					<li>
+						<a class="all" href={zipUrl} download>
+							<Icon name="download" size={15} />
+							<span class="fname">Download all ({detail.attachments.length})</span>
+						</a>
+					</li>
+				{/if}
 			</ul>
 		{/if}
 
@@ -226,11 +416,15 @@ const imageAttachments = $derived(
 				></iframe>
 			{/key}
 		{:else}
-			<pre class="text">{#each linkify(detail.text ?? '') as p, i (i)}{#if p.href}<a
+			{#snippet linked(t: string)}{#each linkify(t) as p, i (i)}{#if p.href}<a
 						href={p.href}
 						target="_blank"
 						rel="noopener noreferrer">{p.text}</a
-					>{:else}{p.text}{/if}{/each}</pre>
+					>{:else}{p.text}{/if}{/each}{/snippet}
+			<div class="text">{#each segments as seg, i (i)}{#if seg.quote}<details class="quote"
+						><summary><span class="s">••• Show quoted text</span><span class="h">Hide quoted text</span></summary
+						><div class="q">{@render linked(seg.text)}</div></details
+					>{:else}<div>{@render linked(seg.text)}</div>{/if}{/each}</div>
 		{/if}
 	</article>
 {:else}
@@ -336,6 +530,103 @@ const imageAttachments = $derived(
 		padding: 0;
 		color: var(--accent);
 		font-weight: 600;
+	}
+	.notice.receipt {
+		background: var(--accent-soft);
+		color: var(--text);
+	}
+	.invite {
+		display: flex;
+		gap: 12px;
+		margin: 0 24px 12px;
+		padding: 12px 14px;
+		border: 1px solid var(--border);
+		border-left: 4px solid var(--accent);
+		border-radius: var(--radius);
+		background: var(--bg-soft);
+	}
+	.invite.cancelled {
+		border-left-color: var(--danger);
+	}
+	.invite.cancelled .inv-title {
+		text-decoration: line-through;
+	}
+	.cal-icon {
+		color: var(--accent);
+		padding-top: 2px;
+	}
+	.inv-main {
+		display: flex;
+		flex-direction: column;
+		gap: 3px;
+		min-width: 0;
+		flex: 1;
+	}
+	.inv-title {
+		font-size: 15px;
+	}
+	.inv-state {
+		color: var(--danger);
+		font-weight: 600;
+		font-size: 13px;
+	}
+	.invite .sub {
+		color: var(--text-soft);
+		font-size: 13px;
+	}
+	.inv-desc {
+		font-size: 13px;
+		color: var(--text-soft);
+	}
+	.inv-desc summary {
+		cursor: pointer;
+		color: var(--accent);
+	}
+	.inv-desc p {
+		margin: 4px 0 0;
+		white-space: pre-wrap;
+	}
+	.inv-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		margin-top: 6px;
+	}
+	.btn.small {
+		height: 28px;
+		padding: 0 12px;
+		font-size: 13px;
+		text-decoration: none;
+	}
+	.btn.small.chosen {
+		border-color: var(--accent);
+		background: var(--accent);
+		color: var(--accent-text);
+	}
+	.quote > summary {
+		display: inline-block;
+		margin: 4px 0;
+		padding: 0 9px;
+		border: 1px solid var(--border);
+		border-radius: 10px;
+		background: var(--bg-soft);
+		color: var(--text-soft);
+		font-size: 12px;
+		line-height: 20px;
+		cursor: pointer;
+		list-style: none;
+		white-space: nowrap;
+	}
+	.quote > summary::-webkit-details-marker {
+		display: none;
+	}
+	.quote[open] > summary .s,
+	.quote:not([open]) > summary .h {
+		display: none;
+	}
+	.quote .q {
+		color: var(--text-soft);
 	}
 	.attachments {
 		display: flex;

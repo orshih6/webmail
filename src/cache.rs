@@ -168,6 +168,8 @@ mod tests {
             text: Some("x".repeat(body)),
             remote_images_blocked: false,
             attachments: vec![],
+            receipt_to: None,
+            invite: None,
         })
     }
 

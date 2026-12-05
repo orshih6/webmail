@@ -49,6 +49,7 @@ pub async fn login(
 
     let new = session::create(&st.db, &email, &req.password, st.config.cookie_secure).await?;
     st.pool.put(&new.auth.ukey, imap).await;
+    crate::schedule::refresh(&st, &new.auth).await;
     Ok((
         jar.add(new.cookie),
         Json(SessionInfo {

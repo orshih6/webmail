@@ -165,7 +165,20 @@ async fn load(db: &PgPool, token: &str) -> AppResult<Auth> {
     })
 }
 
-fn cipher(key: &[u8]) -> Aes256Gcm {
+/// The account as the background worker acts for it (send later, snooze): no web session,
+/// but the same IMAP connection key, so it shares the user's pooled connection.
+pub fn background(email: &str, password: &str) -> Auth {
+    Auth {
+        sid: String::new(),
+        ukey: user_key(email, password),
+        id_hash: vec![],
+        email: email.to_owned(),
+        password: password.to_owned(),
+        csrf: String::new(),
+    }
+}
+
+pub(crate) fn cipher(key: &[u8]) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(key).expect("key is 32 bytes")
 }
 

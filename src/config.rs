@@ -22,6 +22,9 @@ pub struct Config {
     /// Name the sieve server's certificate is checked against (SIEVE_TLS_NAME, default
     /// SIEVE_HOST) — for reaching it by an internal address that the certificate doesn't name.
     pub sieve_tls_name: Option<String>,
+    /// Key (32 bytes, base64) that encrypts the stored passwords send-later and snooze need
+    /// while something is pending (SCHEDULE_KEY); `None` hides both features.
+    pub schedule_key: Option<[u8; 32]>,
     /// Dev only (dev/compose.yml uses a self-signed cert). Never set in the cluster.
     pub tls_accept_invalid_certs: bool,
     /// Off only for plain-http local development.
@@ -50,6 +53,17 @@ impl Config {
             sieve_host: optional("SIEVE_HOST"),
             sieve_port: var_or("SIEVE_PORT", "4190").parse().context("SIEVE_PORT")?,
             sieve_tls_name: optional("SIEVE_TLS_NAME"),
+            schedule_key: optional("SCHEDULE_KEY")
+                .map(|k| {
+                    use base64::Engine;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(k.trim())
+                        .context("SCHEDULE_KEY is not base64")?;
+                    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+                        anyhow::anyhow!("SCHEDULE_KEY must be 32 bytes (openssl rand -base64 32)")
+                    })
+                })
+                .transpose()?,
             tls_accept_invalid_certs: var_or("TLS_ACCEPT_INVALID_CERTS", "0") == "1",
             cookie_secure: var_or("COOKIE_SECURE", "1") != "0",
             message_cache_bytes: var_or("MESSAGE_CACHE_MB", "64")

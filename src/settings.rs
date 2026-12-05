@@ -9,7 +9,7 @@ use crate::{
     error::{AppError, AppResult},
     types::{
         Address, Contact, ContactGroup, ContactGroupInput, ContactInput, Identity, IdentityInput,
-        Prefs, Suggestion,
+        Prefs, Response, ResponseInput, Suggestion,
     },
 };
 
@@ -495,4 +495,80 @@ pub async fn recipients(db: &PgPool, owner: &str, q: &str) -> AppResult<Vec<Sugg
             }),
     );
     Ok(out)
+}
+
+// ---- Saved replies ------------------------------------------------------------------------
+
+const MAX_RESPONSES: i64 = 100;
+
+pub async fn responses(db: &PgPool, owner: &str) -> AppResult<Vec<Response>> {
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, name, text FROM responses WHERE owner = $1 ORDER BY lower(name), id",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, text)| Response { id, name, text })
+        .collect())
+}
+
+pub async fn save_response(
+    db: &PgPool,
+    owner: &str,
+    r: &ResponseInput,
+) -> AppResult<Vec<Response>> {
+    let name = clean_line(&r.name, "name", 100)?;
+    if name.is_empty() {
+        return Err(AppError::BadRequest("give the reply a name".into()));
+    }
+    let text = r.text.replace("\r\n", "\n");
+    if text.trim().is_empty() {
+        return Err(AppError::BadRequest("write the reply's text".into()));
+    }
+    if text.len() > 20_000 {
+        return Err(AppError::BadRequest("the reply is too long".into()));
+    }
+    match r.id {
+        Some(id) => {
+            let done = sqlx::query(
+                "UPDATE responses SET name = $3, text = $4 WHERE id = $1 AND owner = $2",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(&name)
+            .bind(&text)
+            .execute(db)
+            .await?;
+            if done.rows_affected() == 0 {
+                return Err(AppError::NotFound);
+            }
+        }
+        None => {
+            let n: (i64,) = sqlx::query_as("SELECT count(*) FROM responses WHERE owner = $1")
+                .bind(owner)
+                .fetch_one(db)
+                .await?;
+            if n.0 >= MAX_RESPONSES {
+                return Err(AppError::BadRequest("too many saved replies".into()));
+            }
+            sqlx::query("INSERT INTO responses (owner, name, text) VALUES ($1, $2, $3)")
+                .bind(owner)
+                .bind(&name)
+                .bind(&text)
+                .execute(db)
+                .await?;
+        }
+    }
+    responses(db, owner).await
+}
+
+pub async fn delete_response(db: &PgPool, owner: &str, id: i64) -> AppResult<Vec<Response>> {
+    sqlx::query("DELETE FROM responses WHERE id = $1 AND owner = $2")
+        .bind(id)
+        .bind(owner)
+        .execute(db)
+        .await?;
+    responses(db, owner).await
 }

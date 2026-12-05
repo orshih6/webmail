@@ -3,6 +3,7 @@ mod compose;
 mod events;
 mod filters;
 mod mail;
+mod schedule;
 mod settings;
 
 use std::time::Duration;
@@ -62,6 +63,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/messages/notjunk", post(mail::not_junk))
         .route("/messages/archive", post(mail::archive))
         .route("/filters", get(filters::get).post(filters::save))
+        .route("/messages/snooze", post(schedule::snooze))
+        .route("/messages/unsnooze", post(schedule::unsnooze))
+        .route("/messages/receipt", post(mail::receipt))
+        .route("/messages/invite", post(mail::invite_reply))
+        .route("/scheduled/{id}/cancel", post(schedule::cancel))
         .route("/login", post(auth::login))
         .route_layer(middleware::from_fn_with_state(quick, deadline));
 
@@ -76,6 +82,9 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/search", get(mail::search_all))
         .route("/send", post(compose::send))
+        .route("/scheduled/{id}/send", post(schedule::send_now))
+        .route("/message/attachments.zip", get(mail::zip))
+        .route("/message/invite.ics", get(mail::invite_ics))
         .route("/drafts", post(compose::save_draft))
         .route_layer(middleware::from_fn_with_state(slow, deadline));
 
@@ -104,6 +113,13 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/contacts/{id}", delete(settings::delete_contact))
         .route("/recipients", get(settings::recipients))
+        .route("/scheduled", get(schedule::list))
+        .route("/snoozed", get(schedule::snoozed))
+        .route(
+            "/responses",
+            get(settings::responses).post(settings::save_response),
+        )
+        .route("/responses/{id}", delete(settings::delete_response))
         .route("/groups", get(settings::groups).post(settings::save_group))
         .route("/groups/{id}", delete(settings::delete_group))
         .route("/groups/{id}/members", post(settings::group_members))
@@ -126,6 +142,7 @@ async fn public_config(
         license: env!("CARGO_PKG_LICENSE").to_owned(),
         source_url: st.config.source_url.clone(),
         filters: st.sieve.is_some(),
+        scheduling: st.config.schedule_key.is_some(),
     })
 }
 

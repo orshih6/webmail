@@ -1358,3 +1358,305 @@ async fn organising_mail() {
         .req("DELETE", &format!("/api/contacts/{}", ids[1]), None)
         .await;
 }
+
+/// Saved replies, read receipts, calendar invitations, download-all zip, send later and
+/// snooze.
+#[tokio::test]
+async fn writing_and_reading_extras() {
+    if std::env::var("WEBMAIL_IT").as_deref() != Ok("1") {
+        eprintln!("skipped: set WEBMAIL_IT=1 with the dev stack running");
+        return;
+    }
+    let config = Config::from_env().unwrap();
+    assert!(config.schedule_key.is_some(), "dev.env sets SCHEDULE_KEY");
+    let pool = db::connect(&config.database_url).await.unwrap();
+    let state = AppState::new(config, pool.clone());
+    let app = app(state.clone());
+    let tag: u32 = rand::random();
+    let alice = Client::login(&app, "alice@example.test", "alicepass")
+        .await
+        .unwrap();
+    let bob = Client::login(&app, "bob@example.test", "bobpass")
+        .await
+        .unwrap();
+    assert_eq!(bob.get("/api/config").await["scheduling"], true);
+    let uid = |m: &Value| m["uid"].as_u64().unwrap();
+
+    // ---- Saved replies: owner-scoped CRUD.
+    let res = alice
+        .req(
+            "POST",
+            "/api/responses",
+            Some(
+                json!({"id": null, "name": format!("Thanks {tag}"), "text": "Got it,\r\nthanks!"}),
+            ),
+        )
+        .await;
+    let list = json_body(res).await;
+    let r = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == format!("Thanks {tag}"))
+        .unwrap()
+        .clone();
+    assert_eq!(r["text"], "Got it,\nthanks!");
+    let rid = r["id"].as_i64().unwrap();
+    assert!(
+        bob.get("/api/responses")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["id"] != rid)
+    );
+    let res = bob
+        .req(
+            "POST",
+            "/api/responses",
+            Some(json!({"id": rid, "name": "x", "text": "y"})),
+        )
+        .await;
+    assert_eq!(res.status(), 404, "not bob's");
+    alice
+        .req("DELETE", &format!("/api/responses/{rid}"), None)
+        .await;
+    assert!(
+        alice
+            .get("/api/responses")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["id"] != rid)
+    );
+
+    // ---- Read receipts: asked for, shown once, sent as a report, never asked again.
+    let mut m = compose(
+        "bob@example.test",
+        &format!("receipt {tag}"),
+        "did you read it?",
+    );
+    m["receipt"] = json!(true);
+    alice.post("/api/send", m).await;
+    let got = bob.wait_for("INBOX", &format!("receipt {tag}")).await;
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&got)))
+        .await;
+    assert_eq!(d["receipt_to"], "alice@example.test");
+    assert_eq!(d["flags"]["mdn_sent"], false);
+    bob.post(
+        "/api/messages/receipt",
+        json!({"folder": "INBOX", "uid": uid(&got), "send": true}),
+    )
+    .await;
+    let receipt = alice
+        .wait_for("INBOX", &format!("Read: receipt {tag}"))
+        .await;
+    let raw = alice
+        .req(
+            "GET",
+            &format!("/api/message/raw?folder=INBOX&uid={}", uid(&receipt)),
+            None,
+        )
+        .await;
+    let raw =
+        String::from_utf8(raw.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        raw.contains("report-type=disposition-notification"),
+        "{raw}"
+    );
+    assert!(raw.contains("Disposition: manual-action/MDN-sent-manually; displayed"));
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&got)))
+        .await;
+    assert_eq!(d["flags"]["mdn_sent"], true, "never asked again");
+
+    // ---- Calendar invitation (an attached .ics): shown, answered, remembered.
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:it-{tag}\r\nDTSTAMP:20261205T000000Z\r\nDTSTART:20261210T020000Z\r\nDTEND:20261210T030000Z\r\nSUMMARY:Kickoff {tag}\r\nORGANIZER;CN=Alice:mailto:alice@example.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let up = upload(&alice, "invite.ics", "application/ics", ics.as_bytes()).await;
+    let mut m = compose("bob@example.test", &format!("invite {tag}"), "join us");
+    m["uploads"] = json!([up["id"]]);
+    alice.post("/api/send", m).await;
+    let inv = bob.wait_for("INBOX", &format!("invite {tag}")).await;
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&inv)))
+        .await;
+    assert_eq!(d["invite"]["summary"], format!("Kickoff {tag}"));
+    assert_eq!(d["invite"]["method"], "REQUEST");
+    assert_eq!(d["invite"]["start"], "2026-12-10T02:00:00Z");
+    bob.post(
+        "/api/messages/invite",
+        json!({"folder": "INBOX", "uid": uid(&inv), "reply": "accepted"}),
+    )
+    .await;
+    let ans = alice
+        .wait_for("INBOX", &format!("Accepted: Kickoff {tag}"))
+        .await;
+    let d2 = alice
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&ans)))
+        .await;
+    assert_eq!(d2["invite"]["method"], "REPLY");
+    assert_eq!(d2["invite"]["attendees"][0]["status"], "ACCEPTED");
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&inv)))
+        .await;
+    assert_eq!(d["flags"]["invite_reply"], "accepted");
+    let res = bob
+        .req(
+            "GET",
+            &format!("/api/message/invite.ics?folder=INBOX&uid={}", uid(&inv)),
+            None,
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+
+    // ---- Download all attachments: one zip, distinct names.
+    let a1 = upload(&alice, "notes.txt", "text/plain", b"one").await;
+    let a2 = upload(&alice, "notes.txt", "text/plain", b"two").await;
+    let mut m = compose("bob@example.test", &format!("zip {tag}"), "files");
+    m["uploads"] = json!([a1["id"], a2["id"]]);
+    alice.post("/api/send", m).await;
+    let z = bob.wait_for("INBOX", &format!("zip {tag}")).await;
+    let res = bob
+        .req(
+            "GET",
+            &format!("/api/message/attachments.zip?folder=INBOX&uid={}", uid(&z)),
+            None,
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains(".zip")
+    );
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut names: Vec<String> = (0..zip.len())
+        .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["notes (2).txt", "notes.txt"]);
+
+    // ---- Send later: listed, cancel → back to Drafts; scheduled again, sent by the worker.
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    let mut m = compose(
+        "bob@example.test",
+        &format!("later {tag}"),
+        "from the future",
+    );
+    m["send_at"] = json!(later);
+    let res = alice.req("POST", "/api/send", Some(m.clone())).await;
+    assert_eq!(res.status(), 200);
+    let s = json_body(res).await;
+    let sid = s["id"].as_i64().unwrap();
+    assert!(
+        alice
+            .get("/api/scheduled")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["id"] == sid)
+    );
+    let res = alice
+        .req("POST", &format!("/api/scheduled/{sid}/cancel"), None)
+        .await;
+    let back = json_body(res).await;
+    assert!(back["draft"]["uid"].is_u64(), "back in Drafts: {back}");
+    let drafts = back["draft"]["folder"].as_str().unwrap().to_owned();
+    alice.wait_for(&drafts, &format!("later {tag}")).await;
+    let mut past = m.clone();
+    past["send_at"] = json!((chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
+    let res = alice.req("POST", "/api/send", Some(past)).await;
+    assert_eq!(res.status(), 400, "a time in the past is refused");
+    let res = alice.req("POST", "/api/send", Some(m)).await;
+    let sid = json_body(res).await["id"].as_i64().unwrap();
+    let kept: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM stored_credentials WHERE owner = 'alice@example.test'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kept.0, 1, "password kept while something is pending");
+    sqlx::query("UPDATE scheduled_sends SET send_at = now() - interval '1 second' WHERE id = $1")
+        .bind(sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    webmail::schedule::run_due(&state).await;
+    bob.wait_for("INBOX", &format!("later {tag}")).await;
+    alice.wait_for("Sent", &format!("later {tag}")).await;
+    assert!(
+        alice
+            .get("/api/scheduled")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["id"] != sid)
+    );
+
+    // ---- Snooze: away until the time, then back in Inbox, unread.
+    let sz = bob.wait_for("INBOX", &format!("zip {tag}")).await;
+    bob.post(
+        "/api/messages/flag",
+        json!({"folder": "INBOX", "uids": [uid(&sz)], "flag": "seen", "value": true}),
+    )
+    .await;
+    let until = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/snooze",
+            Some(json!({"folder": "INBOX", "uids": [uid(&sz)], "until": until})),
+        )
+        .await;
+    let moved = json_body(res).await;
+    let snoozed = moved["to"].as_str().unwrap().to_owned();
+    assert!(bob.list("INBOX", &format!("zip {tag}")).await.is_empty());
+    let in_snoozed = bob.wait_for(&snoozed, &format!("zip {tag}")).await;
+    let listed = bob.get("/api/snoozed").await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["uid"] == in_snoozed["uid"]),
+        "{listed}"
+    );
+    sqlx::query(
+        "UPDATE snoozes SET until = now() - interval '1 second' WHERE owner = 'bob@example.test'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    webmail::schedule::run_due(&state).await;
+    let woke = bob.wait_for("INBOX", &format!("zip {tag}")).await;
+    assert_eq!(woke["flags"]["seen"], false, "back as new mail");
+    // Unsnooze by hand returns it at once.
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/snooze",
+            Some(json!({"folder": "INBOX", "uids": [uid(&woke)], "until": until})),
+        )
+        .await;
+    let again = json_body(res).await["uids"][0].as_u64().unwrap();
+    bob.post(
+        "/api/messages/unsnooze",
+        json!({"folder": snoozed, "uids": [again]}),
+    )
+    .await;
+    bob.wait_for("INBOX", &format!("zip {tag}")).await;
+    let left: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM stored_credentials WHERE owner = 'bob@example.test'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left.0, 0, "password dropped when nothing is pending");
+}

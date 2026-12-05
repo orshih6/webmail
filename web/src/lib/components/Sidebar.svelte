@@ -5,6 +5,7 @@ import { api } from '$lib/api/client';
 import type { Folder } from '$lib/api/types/Folder';
 import type { MoveResult } from '$lib/api/types/MoveResult';
 import type { Quota } from '$lib/api/types/Quota';
+import type { Scheduled } from '$lib/api/types/Scheduled';
 import { folderUrl, size } from '$lib/format';
 import { app, brand, clearComposeBackups, fail, toast, undoToast } from '$lib/state.svelte';
 import Icon, { type IconName } from './Icon.svelte';
@@ -41,6 +42,22 @@ $effect(() => {
 		.then((q) => (quota = q))
 		.catch(() => {});
 });
+// ---- Scheduled sends: a link while any are waiting ------------------------------------------
+let scheduled = $state(0);
+let failedSends = $state(0);
+$effect(() => {
+	void app.changed;
+	if (!app.email || !brand.scheduling) return;
+	api<Scheduled[]>('GET', '/scheduled')
+		.then((l) => {
+			scheduled = l.length;
+			failedSends = l.filter((x) => x.error).length;
+		})
+		.catch(() => {});
+});
+const iconFor = (f: Folder): IconName =>
+	f.special ? icons[f.special] : /(^|[./])Snoozed$/i.test(f.path) ? 'clock' : 'folder';
+
 const used = $derived(quota?.limit ? Math.min(100, (quota.used / quota.limit) * 100) : null);
 const quotaText = $derived(
 	quota
@@ -261,7 +278,7 @@ async function logout() {
 							ondragleave={() => dropTarget === f.path && (dropTarget = null)}
 							ondrop={(e) => drop(e, f)}
 						>
-							<Icon name={f.special ? icons[f.special] : 'folder'} size={17} />
+							<Icon name={iconFor(f)} size={17} />
 							<span class="name">{f.name}</span>
 							{#if f.unread > 0 && f.special !== 'sent' && f.special !== 'trash'}
 								<span class="count">{f.unread}</span>
@@ -291,6 +308,11 @@ async function logout() {
 	</ul>
 
 	<div class="links">
+		{#if scheduled > 0}
+			<a href="/mail/scheduled" class:active={page.url.pathname === '/mail/scheduled'} onclick={() => (app.drawer = false)}
+				><Icon name="clock" size={17} /> Scheduled <span class="count" class:warn={failedSends > 0}>{scheduled}</span></a
+			>
+		{/if}
 		<a href="/mail/settings?tab=contacts" onclick={() => (app.drawer = false)}><Icon name="users" size={17} /> Contacts</a>
 		<a href="/mail/settings" onclick={() => (app.drawer = false)}><Icon name="sliders" size={17} /> Settings</a>
 	</div>
@@ -471,6 +493,17 @@ async function logout() {
 		border-radius: var(--radius);
 		color: var(--text-soft);
 		text-decoration: none;
+	}
+	.links a.active {
+		background: var(--bg-active);
+		color: var(--text);
+		font-weight: 600;
+	}
+	.links .count {
+		margin-left: auto;
+	}
+	.links .count.warn {
+		color: var(--danger);
 	}
 	.links a:hover {
 		background: var(--bg-hover);

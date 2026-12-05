@@ -24,6 +24,10 @@ const FRAME_STYLE: &str = "html{margin:0;padding:0}body{margin:0;padding:12px;\
 font:14px/1.5 system-ui,sans-serif;color:#1f2328;background:#fff;overflow-wrap:break-word}\
 img{max-width:100%;height:auto}pre{white-space:pre-wrap}\
 blockquote{margin:0 0 0 .5em;padding-left:.75em;border-left:3px solid #d0d7de}\
+details.wm-q>summary{display:inline-block;margin:6px 0;padding:0 9px;border:1px solid #d0d7de;\
+border-radius:10px;background:#f6f8fa;color:#57606a;font:12px/20px system-ui,sans-serif;\
+cursor:pointer;list-style:none}details.wm-q>summary::-webkit-details-marker{display:none}\
+details.wm-q[open]>summary .s,details.wm-q:not([open])>summary .h{display:none}\
 @media (max-width:640px){body{padding:8px}table{width:100%!important;max-width:100%!important}\
 td,th{height:auto!important}td[width],th[width]{width:auto!important}\
 [style*=nowrap]{white-space:normal!important}img{height:auto!important}*{min-width:0!important}}";
@@ -31,6 +35,7 @@ td,th{height:auto!important}td[width],th[width]{width:auto!important}\
 /// Returns the full HTML document and whether any remote resource was removed.
 pub fn document(html: &str, cids: &HashMap<String, String>, allow_remote: bool) -> (String, bool) {
     let (body, blocked) = body(html, cids, allow_remote);
+    let body = collapse_quotes(&body);
     // A blocked image keeps its <img> without a src: browsers draw a broken-image icon and
     // its alt text (often underlined, inside a link) where the picture would be. Leave them
     // out until the user shows images; the notice above the message says they are hidden.
@@ -57,6 +62,75 @@ pub fn body(html: &str, cids: &HashMap<String, String>, allow_remote: bool) -> (
     let body = clean(html, cids, allow_remote, blocked.clone());
     let (body, css_blocked) = neutralize_style_blocks(&body, allow_remote);
     (body, blocked.load(Ordering::Relaxed) || css_blocked)
+}
+
+/// Long quoted text (a top-level `<blockquote>`, usually the rest of the thread) starts
+/// folded behind "Show quoted text", as Roundcube's hide_blockquote does for plain text.
+/// `<details>` opens without any script, so it works in the sandboxed frame. Runs on
+/// sanitized markup, where every attribute value is quoted.
+pub fn collapse_quotes(html: &str) -> String {
+    const SUMMARY: &str = "<details class=\"wm-q\"><summary><span class=\"s\">••• Show quoted text</span>\
+        <span class=\"h\">Hide quoted text</span></summary>";
+    let b = html.as_bytes();
+    // (start of the opening tag, end after the closing tag) of each long top-level quote.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let (mut depth, mut start, mut text, mut breaks) = (0usize, 0usize, 0usize, 0usize);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'<' {
+            if depth > 0 && !b[i].is_ascii_whitespace() {
+                text += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // A tag: up to the '>' that isn't inside a quoted attribute value.
+        let tag_start = i;
+        let mut quote = None;
+        while i < b.len() {
+            match (quote, b[i]) {
+                (None, b'"' | b'\'') => quote = Some(b[i]),
+                (Some(q), c) if c == q => quote = None,
+                (None, b'>') => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        i += 1;
+        let tag = &html[tag_start..i.min(html.len())];
+        let name: String = tag[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "blockquote" => {
+                if depth == 0 {
+                    (start, text, breaks) = (tag_start, 0, 0);
+                }
+                depth += 1;
+            }
+            "/blockquote" if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && (breaks >= 4 || text >= 300) {
+                    spans.push((start, i.min(html.len())));
+                }
+            }
+            "br" | "p" | "div" | "li" | "tr" if depth > 0 => breaks += 1,
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(html.len() + spans.len() * 200);
+    let mut last = 0;
+    for (s, e) in spans {
+        out.push_str(&html[last..s]);
+        out.push_str(SUMMARY);
+        out.push_str(&html[s..e]);
+        out.push_str("</details>");
+        last = e;
+    }
+    out.push_str(&html[last..]);
+    out
 }
 
 /// A standalone document around an already-sanitized body; `head` is trusted extra markup.
@@ -457,6 +531,23 @@ mod tests {
         let (d, blocked) =
             doc(r#"<table background="https://t/x.png"><tr><td>x</td></tr></table>"#);
         assert!(blocked && !d.contains("https://t/"), "{d}");
+    }
+
+    #[test]
+    fn long_quotes_fold_short_ones_stay() {
+        let long = "<p>Yes.</p><blockquote><p>a</p><p>b</p><blockquote><p>c</p></blockquote><p>d</p></blockquote><p>tail</p>".to_string();
+        let out = collapse_quotes(&long);
+        assert_eq!(out.matches("<details").count(), 1, "{out}");
+        assert!(out.starts_with("<p>Yes.</p><details class=\"wm-q\">"));
+        assert!(out.ends_with("</blockquote></details><p>tail</p>"));
+        let short = "<blockquote>ok</blockquote>";
+        assert_eq!(collapse_quotes(short), short);
+        // A '<blockquote' inside an attribute value is not a tag.
+        let tricky = "<a title=\"<blockquote>\">x</a><p>y</p>";
+        assert_eq!(collapse_quotes(tricky), tricky);
+        // End to end, through the sanitizer.
+        let (doc, _) = document(&long, &HashMap::new(), false);
+        assert!(doc.contains("<details class=\"wm-q\"><summary>"));
     }
 
     #[test]

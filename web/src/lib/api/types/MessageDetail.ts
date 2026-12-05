@@ -2,6 +2,7 @@
 import type { Address } from "./Address";
 import type { Attachment } from "./Attachment";
 import type { Flags } from "./Flags";
+import type { Invite } from "./Invite";
 
 export type MessageDetail = { folder: string, uid: number, subject: string, from: Address | null, to: Array<Address>, cc: Array<Address>, 
 /**
@@ -16,4 +17,8 @@ html: string | null, text: string | null,
 /**
  * True when remote images were stripped; re-request with `images=1` to allow them.
  */
-remote_images_blocked: boolean, attachments: Array<Attachment>, };
+remote_images_blocked: boolean, attachments: Array<Attachment>, 
+/**
+ * Where the sender wants a read receipt sent (Disposition-Notification-To), if anywhere.
+ */
+receipt_to: string | null, invite: Invite | null, };

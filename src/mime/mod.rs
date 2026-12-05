@@ -1,5 +1,6 @@
 //! Turning RFC 822 bytes into API shapes.
 
+pub mod ical;
 pub mod sanitize;
 
 use std::collections::HashMap;
@@ -117,6 +118,8 @@ pub fn detail(
             text: Some(String::from_utf8_lossy(raw).into_owned()),
             remote_images_blocked: false,
             attachments: vec![],
+            receipt_to: None,
+            invite: None,
         };
     };
 
@@ -184,7 +187,151 @@ pub fn detail(
         text: m.body_text(0).map(|t| t.into_owned()),
         remote_images_blocked,
         attachments,
+        receipt_to: receipt_to(&m),
+        invite: calendar(&m).and_then(|c| ical::parse(&c)).map(|p| p.invite),
     }
+}
+
+/// Every attachment the reader lists (inline images in the HTML excluded), as a zip.
+pub fn attachments_zip(raw: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let listed = detail("", 0, raw, Flags::default(), false).attachments;
+    if listed.is_empty() {
+        return None;
+    }
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut used: Vec<String> = Vec::new();
+    for a in listed {
+        let data = attachment(raw, a.index)?;
+        // Names inside the zip: no paths, no duplicates.
+        let base: String = a
+            .filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("attachment")
+            .chars()
+            .map(|c| if c.is_control() { '_' } else { c })
+            .collect();
+        let base = if base.trim_matches('.').is_empty() {
+            "attachment".to_owned()
+        } else {
+            base
+        };
+        let mut name = base.clone();
+        let mut n = 2;
+        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+            name = match base.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+                _ => format!("{base} ({n})"),
+            };
+            n += 1;
+        }
+        used.push(name.clone());
+        w.start_file(name, opts).ok()?;
+        w.write_all(&data.data).ok()?;
+    }
+    Some(w.finish().ok()?.into_inner())
+}
+
+/// RFC 2047 encoded-word for a header value, when it isn't plain ASCII.
+fn header_text(s: &str) -> String {
+    let s: String = s.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    if s.is_ascii() {
+        s
+    } else {
+        format!("=?UTF-8?B?{}?=", STANDARD.encode(s.as_bytes()))
+    }
+}
+
+/// A read receipt (RFC 8098 multipart/report) from `me` for message `m`, to `to`.
+pub fn mdn(m: &Message, me: &str, to: &str, app: &str) -> Vec<u8> {
+    let subject = m.subject().unwrap_or_default();
+    let original = m.message_id().map(|i| format!("<{i}>"));
+    let domain = me.rsplit_once('@').map_or("localhost", |d| d.1);
+    let boundary = format!(
+        "mdn-{}",
+        STANDARD
+            .encode(rand::random::<[u8; 12]>())
+            .replace(['+', '/', '='], "x")
+    );
+    let now = chrono::Utc::now();
+    let sent = m.date().map(|d| d.to_rfc822()).unwrap_or_default();
+    let human = format!(
+        "This is a read receipt for the message you sent to {me}.\r\n\r\n\
+         Subject: {subject}\r\nSent: {sent}\r\n\r\n\
+         It only confirms that the message was displayed; it doesn't say it was read or understood.\r\n"
+    );
+    let mut out = String::new();
+    out.push_str(&format!("Date: {}\r\n", now.to_rfc2822()));
+    out.push_str(&format!("From: {me}\r\nTo: {to}\r\n"));
+    out.push_str(&format!(
+        "Subject: {}\r\n",
+        header_text(&format!("Read: {subject}"))
+    ));
+    out.push_str(&format!(
+        "Message-ID: <{}@{domain}>\r\n",
+        STANDARD
+            .encode(rand::random::<[u8; 15]>())
+            .replace(['+', '/'], "x")
+    ));
+    if let Some(o) = &original {
+        out.push_str(&format!("In-Reply-To: {o}\r\nReferences: {o}\r\n"));
+    }
+    out.push_str("Auto-Submitted: auto-replied\r\nMIME-Version: 1.0\r\n");
+    out.push_str(&format!(
+        "Content-Type: multipart/report; report-type=disposition-notification;\r\n boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    out.push_str(&format!(
+        "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    ));
+    let b64 = STANDARD.encode(human.as_bytes());
+    for chunk in b64.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!(
+        "--{boundary}\r\nContent-Type: message/disposition-notification\r\n\r\n"
+    ));
+    out.push_str(&format!(
+        "Reporting-UA: {}\r\n",
+        app.replace(['\r', '\n'], "")
+    ));
+    out.push_str(&format!("Final-Recipient: rfc822;{me}\r\n"));
+    if let Some(o) = &original {
+        out.push_str(&format!("Original-Message-ID: {o}\r\n"));
+    }
+    out.push_str("Disposition: manual-action/MDN-sent-manually; displayed\r\n\r\n");
+    out.push_str(&format!("--{boundary}--\r\n"));
+    out.into_bytes()
+}
+
+/// The address a read receipt goes to (Disposition-Notification-To, RFC 8098), if the
+/// sender asked for one. Only a single plain address is honoured.
+pub fn receipt_to(m: &Message) -> Option<String> {
+    use std::str::FromStr;
+    let v = m.header_raw("Disposition-Notification-To")?;
+    let addr = mail_parser::MessageParser::new()
+        .parse_headers(format!("To: {}\r\n\r\n", v.trim()).as_bytes())?
+        .to()?
+        .first()?
+        .address()?
+        .to_owned();
+    lettre::Address::from_str(&addr).ok().map(|_| addr)
+}
+
+/// The text of the message's calendar part (text/calendar, or an attached .ics), if any.
+pub fn calendar(m: &Message) -> Option<String> {
+    m.parts.iter().find_map(|p| {
+        let ct = content_type(p);
+        let ics_name = p
+            .attachment_name()
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
+        (ct == "text/calendar" || ct == "application/ics" || ics_name)
+            .then(|| String::from_utf8_lossy(p.contents()).into_owned())
+            .filter(|t| t.contains("BEGIN:VEVENT"))
+    })
 }
 
 /// The From address, for the "load images from contacts" preference.

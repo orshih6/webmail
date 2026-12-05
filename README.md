@@ -38,12 +38,18 @@ It has no user database of its own — people sign in with their mail account.
   ManageSieve. Stored in Roundcube's format, so filters made in either client are the
   same filters; rules written by other programs are kept untouched.
 - **Writing** — plain text or rich text (formatting, links, pasted images sent inline),
+  **send later** (the server sends it even with the app closed), **saved replies**, read
+  receipts,
   attachments up to 25 MB, drafts that autosave, reply/reply-all/forward, identities with
   signatures, address book with **groups** and autocomplete (a group expands to its
   members).
 - **Folders** — create, nest, rename, delete, mark all read; Unicode names; storage used
   of your quota.
-- **Reading** — view source, download `.eml`, print, image attachment previews.
+- **Reading** — view source, download `.eml`, print, image attachment previews, long
+  quotes folded, **download all attachments** as a zip, **calendar invitations** shown
+  as an event with Yes / Maybe / No (iMIP replies) and Add to calendar, read-receipt
+  requests answered or declined once, **snooze** (back in Inbox, unread, at the time you
+  pick).
 - **Built for real use** — fast on 20,000-message folders (~12 ms per page), opened
   messages cached and the next one preloaded so `j`/`k` feel instant, a calm
   "reconnecting" banner when the mail server is slow or down, sign back in over the page
@@ -68,7 +74,9 @@ assumes both:
   are stripped until the user asks (or per preference: never / from contacts / always).
 - **Passwords are never stored in recoverable form.** Signing in is an IMAP LOGIN. The
   session row holds the password encrypted under a key that exists only in the user's
-  cookie, so a database dump alone yields nothing usable.
+  cookie, so a database dump alone yields nothing usable. Send later and snooze (only with
+  `SCHEDULE_KEY` set) keep the password while something is pending, encrypted under that
+  server key, and delete it when nothing is left — as Roundcube does for its sessions.
 - **Strict CSP** (hashed inline bootstrap, no third-party origins), CSRF tokens on every
   mutation, `SameSite=Strict` cookies, login rate limiting per IP and per account.
 - **Implicit TLS only** to the mail server (IMAPS 993, SMTPS 465). ManageSieve has no
@@ -122,6 +130,7 @@ All configuration is environment variables.
 | `SIEVE_HOST` | — | ManageSieve server for filters and out-of-office (port 4190, STARTTLS); unset hides them |
 | `SIEVE_PORT` | `4190` | |
 | `SIEVE_TLS_NAME` | `SIEVE_HOST` | name the sieve certificate is checked against, when SIEVE_HOST is an internal address |
+| `SCHEDULE_KEY` | — | 32 bytes, base64 (`openssl rand -base64 32`): turns on send later and snooze, and encrypts the password they keep while something is pending; unset hides them |
 | `APP_NAME` | `Webmail` | name shown in the UI, page titles, installed app and `User-Agent` |
 | `SOURCE_URL` | this repository | link to the source of the version you run (AGPL §13 — point it at your fork if you modify it) |
 | `MAIL_TIMEOUT_SECS` | `30` | how long a request may wait on the mail server (sending gets 4×) |
