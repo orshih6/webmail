@@ -38,8 +38,8 @@ It has no user database of its own — people sign in with their mail account.
   ManageSieve. Stored in Roundcube's format, so filters made in either client are the
   same filters; rules written by other programs are kept untouched.
 - **Writing** — plain text or rich text (formatting, links, pasted images sent inline),
-  **send later** (the server sends it even with the app closed), **saved replies**, read
-  receipts,
+  **undo send**, **send later** (the server sends it even with the app closed), **saved
+  replies**, read receipts, priority, forward inline or **as attachment**, redirect,
   attachments up to 25 MB, drafts that autosave, reply/reply-all/forward, identities with
   signatures, address book with **groups** and autocomplete (a group expands to its
   members).
@@ -49,7 +49,11 @@ It has no user database of its own — people sign in with their mail account.
   quotes folded, **download all attachments** as a zip, **calendar invitations** shown
   as an event with Yes / Maybe / No (iMIP replies) and Add to calendar, read-receipt
   requests answered or declined once, **snooze** (back in Inbox, unread, at the time you
-  pick).
+  pick), one-click **unsubscribe** from mailing lists, PDFs open in the browser's viewer.
+- **Organising** — five colour **labels** (Thunderbird's), search operators (`from:`
+  `has:attachment` `after:` `larger:` `label:`…) and a search form, "filter messages like
+  this", hide folders from the list, **import / export** (.eml, mbox, zip; contacts as vCard).
+- **Account** — change your password (with `PASSWORD_API_URL`), sign out after inactivity.
 - **Built for real use** — fast on 20,000-message folders (~12 ms per page), opened
   messages cached and the next one preloaded so `j`/`k` feel instant, a calm
   "reconnecting" banner when the mail server is slow or down, sign back in over the page
@@ -130,6 +134,8 @@ All configuration is environment variables.
 | `SIEVE_HOST` | — | ManageSieve server for filters and out-of-office (port 4190, STARTTLS); unset hides them |
 | `SIEVE_PORT` | `4190` | |
 | `SIEVE_TLS_NAME` | `SIEVE_HOST` | name the sieve certificate is checked against, when SIEVE_HOST is an internal address |
+| `PASSWORD_API_URL` | — | where passwords change: `PATCH {url}/users/{email}` with `{"password": …}`, as docker-mailserver's dms-admin offers; unset hides it |
+| `PASSWORD_API_KEY` | — | bearer token for that API |
 | `SCHEDULE_KEY` | — | 32 bytes, base64 (`openssl rand -base64 32`): turns on send later and snooze, and encrypts the password they keep while something is pending; unset hides them |
 | `APP_NAME` | `Webmail` | name shown in the UI, page titles, installed app and `User-Agent` |
 | `SOURCE_URL` | this repository | link to the source of the version you run (AGPL §13 — point it at your fork if you modify it) |

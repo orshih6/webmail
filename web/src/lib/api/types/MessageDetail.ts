@@ -3,6 +3,7 @@ import type { Address } from "./Address";
 import type { Attachment } from "./Attachment";
 import type { Flags } from "./Flags";
 import type { Invite } from "./Invite";
+import type { Unsubscribe } from "./Unsubscribe";
 
 export type MessageDetail = { folder: string, uid: number, subject: string, from: Address | null, to: Array<Address>, cc: Array<Address>, 
 /**
@@ -21,4 +22,12 @@ remote_images_blocked: boolean, attachments: Array<Attachment>,
 /**
  * Where the sender wants a read receipt sent (Disposition-Notification-To), if anywhere.
  */
-receipt_to: string | null, invite: Invite | null, };
+receipt_to: string | null, invite: Invite | null, 
+/**
+ * 1 (highest) … 5 (lowest); 3 is normal.
+ */
+priority: number, 
+/**
+ * How to leave the mailing list this came from (List-Unsubscribe), if it says.
+ */
+unsubscribe: Unsubscribe | null, };

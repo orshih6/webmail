@@ -12,4 +12,8 @@ filters: boolean,
 /**
  * Send later and snooze are available (SCHEDULE_KEY is set).
  */
-scheduling: boolean, };
+scheduling: boolean, 
+/**
+ * Users can change their password here (PASSWORD_API_URL is set).
+ */
+password_change: boolean, };

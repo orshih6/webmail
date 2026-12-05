@@ -120,6 +120,8 @@ pub fn detail(
             attachments: vec![],
             receipt_to: None,
             invite: None,
+            priority: 3,
+            unsubscribe: None,
         };
     };
 
@@ -189,7 +191,60 @@ pub fn detail(
         attachments,
         receipt_to: receipt_to(&m),
         invite: calendar(&m).and_then(|c| ical::parse(&c)).map(|p| p.invite),
+        priority: priority(&m),
+        unsubscribe: unsubscribe(&m),
     }
+}
+
+/// 1 (highest) … 5 (lowest), 3 normal: X-Priority ("1 (Highest)"), else Importance / Priority.
+pub fn priority(m: &Message) -> u8 {
+    let raw = |h: &str| m.header_raw(h).map(|v| v.trim().to_ascii_lowercase());
+    if let Some(v) = raw("X-Priority")
+        && let Some(d) = v.chars().next().and_then(|c| c.to_digit(10))
+        && (1..=5).contains(&d)
+    {
+        return d as u8;
+    }
+    match raw("Importance").or_else(|| raw("Priority")).as_deref() {
+        Some("high" | "urgent") => 1,
+        Some("low" | "non-urgent") => 5,
+        _ => 3,
+    }
+}
+
+/// List-Unsubscribe (RFC 2369): `<mailto:…>, <https://…>`; one-click when the list also
+/// sends `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058) for an https URL.
+pub fn unsubscribe(m: &Message) -> Option<crate::types::Unsubscribe> {
+    let v = m.header_raw("List-Unsubscribe")?;
+    let (mut url, mut mailto) = (None, None);
+    for part in v.split(',') {
+        let item = part
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim();
+        let low = item.to_ascii_lowercase();
+        if low.starts_with("mailto:") && mailto.is_none() {
+            mailto = Some(item.to_owned());
+        } else if (low.starts_with("https://") || low.starts_with("http://")) && url.is_none() {
+            url = Some(item.to_owned());
+        }
+    }
+    if url.is_none() && mailto.is_none() {
+        return None;
+    }
+    let one_click = url
+        .as_deref()
+        .is_some_and(|u| u.to_ascii_lowercase().starts_with("https://"))
+        && m.header_raw("List-Unsubscribe-Post").is_some_and(|p| {
+            p.to_ascii_lowercase()
+                .contains("list-unsubscribe=one-click")
+        });
+    Some(crate::types::Unsubscribe {
+        one_click,
+        url,
+        mailto,
+    })
 }
 
 /// Every attachment the reader lists (inline images in the HTML excluded), as a zip.

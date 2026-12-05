@@ -121,11 +121,13 @@ pub fn removal_cookie() -> Cookie<'static> {
 
 /// Deletes idle sessions (their uploads cascade). Run periodically.
 pub async fn sweep(db: &PgPool) -> AppResult<u64> {
-    let r =
-        sqlx::query("DELETE FROM sessions WHERE last_seen_at < now() - make_interval(hours => $1)")
-            .bind(IDLE_HOURS)
-            .execute(db)
-            .await?;
+    let r = sqlx::query(
+        "DELETE FROM sessions WHERE last_seen_at < now()
+               - make_interval(mins => coalesce(idle_minutes, $1 * 60))",
+    )
+    .bind(IDLE_HOURS)
+    .execute(db)
+    .await?;
     Ok(r.rows_affected())
 }
 
@@ -139,7 +141,8 @@ async fn load(db: &PgPool, token: &str) -> AppResult<Auth> {
 
     let row: Option<(String, Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
         "UPDATE sessions SET last_seen_at = now()
-         WHERE id_hash = $1 AND last_seen_at > now() - make_interval(hours => $2)
+         WHERE id_hash = $1
+           AND last_seen_at > now() - make_interval(mins => coalesce(idle_minutes, $2 * 60))
          RETURNING email, nonce, secret, csrf",
     )
     .bind(&id_hash)
@@ -163,6 +166,16 @@ async fn load(db: &PgPool, token: &str) -> AppResult<Auth> {
         password,
         csrf,
     })
+}
+
+/// Applies the account's auto sign-out preference to all its sessions (0 = the default).
+pub async fn set_idle_limit(db: &PgPool, email: &str, minutes: u32) -> AppResult<()> {
+    sqlx::query("UPDATE sessions SET idle_minutes = $2 WHERE email = $1")
+        .bind(email)
+        .bind((minutes > 0).then_some(minutes as i32))
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// The account as the background worker acts for it (send later, snooze): no web session,

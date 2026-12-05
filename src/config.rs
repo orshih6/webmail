@@ -22,6 +22,11 @@ pub struct Config {
     /// Name the sieve server's certificate is checked against (SIEVE_TLS_NAME, default
     /// SIEVE_HOST) — for reaching it by an internal address that the certificate doesn't name.
     pub sieve_tls_name: Option<String>,
+    /// Where passwords are changed (PASSWORD_API_URL): an API with `PATCH {url}/users/{email}`
+    /// taking `{"password": "…"}`, as docker-mailserver's dms-admin offers. `None` hides it.
+    pub password_api_url: Option<String>,
+    /// Bearer token for that API (PASSWORD_API_KEY).
+    pub password_api_key: Option<String>,
     /// Key (32 bytes, base64) that encrypts the stored passwords send-later and snooze need
     /// while something is pending (SCHEDULE_KEY); `None` hides both features.
     pub schedule_key: Option<[u8; 32]>,
@@ -53,6 +58,9 @@ impl Config {
             sieve_host: optional("SIEVE_HOST"),
             sieve_port: var_or("SIEVE_PORT", "4190").parse().context("SIEVE_PORT")?,
             sieve_tls_name: optional("SIEVE_TLS_NAME"),
+            password_api_url: optional("PASSWORD_API_URL")
+                .map(|u| u.trim_end_matches('/').to_owned()),
+            password_api_key: optional("PASSWORD_API_KEY"),
             schedule_key: optional("SCHEDULE_KEY")
                 .map(|k| {
                     use base64::Engine;

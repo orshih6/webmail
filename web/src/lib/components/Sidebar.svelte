@@ -3,10 +3,12 @@ import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { api } from '$lib/api/client';
 import type { Folder } from '$lib/api/types/Folder';
+import type { ImportResult } from '$lib/api/types/ImportResult';
 import type { MoveResult } from '$lib/api/types/MoveResult';
 import type { Quota } from '$lib/api/types/Quota';
 import type { Scheduled } from '$lib/api/types/Scheduled';
 import { folderUrl, size } from '$lib/format';
+import { allLabels } from '$lib/labels';
 import { app, brand, clearComposeBackups, fail, toast, undoToast } from '$lib/state.svelte';
 import Icon, { type IconName } from './Icon.svelte';
 import Menu, { type MenuItem } from './Menu.svelte';
@@ -146,6 +148,50 @@ function remove(f: Folder) {
 	run('/folders/delete', { folder: f.path }, `Folder “${f.name}” deleted`);
 }
 
+// ---- Import / export / hide ---------------------------------------------------------------
+let importInput = $state<HTMLInputElement>();
+let importInto = '';
+
+function pickImport(f: Folder) {
+	importInto = f.path;
+	importInput?.click();
+}
+
+async function importFiles(files: FileList | null) {
+	if (!files?.length || !importInto) return;
+	const form = new FormData();
+	form.append('folder', importInto);
+	for (const file of files) form.append('file', file);
+	const name = app.folders.find((x) => x.path === importInto)?.name ?? importInto;
+	toast(`Importing into ${name}…`);
+	try {
+		const r = await api<ImportResult>('POST', '/messages/import', form);
+		toast(
+			`${r.imported} message${r.imported === 1 ? '' : 's'} imported into ${name}${r.skipped ? ` (${r.skipped} skipped)` : ''}`
+		);
+		onrefresh();
+	} catch (e) {
+		fail(e);
+	} finally {
+		if (importInput) importInput.value = '';
+	}
+}
+
+async function hide(f: Folder) {
+	try {
+		await api('POST', '/folders/subscribe', { folder: f.path, subscribed: false });
+		toast(`“${f.name}” is hidden. Show it again in Settings → Folders.`);
+		if (current === f.path) goto(folderUrl('INBOX'));
+		onrefresh();
+	} catch (e) {
+		fail(e);
+	}
+}
+
+const shownFolders = $derived(
+	app.folders.filter((f) => f.subscribed || f.special || current === f.path)
+);
+
 function items(f: Folder): MenuItem[] {
 	const out: MenuItem[] = [];
 	if (f.unread > 0)
@@ -154,7 +200,18 @@ function items(f: Folder): MenuItem[] {
 			run: () => run('/folders/read', { folder: f.path }, `${f.name}: all read`)
 		});
 	if (f.delimiter) out.push({ label: 'New subfolder…', run: () => startCreate(f.path) });
+	if (f.selectable) {
+		out.push(
+			{ label: 'Import messages…', run: () => pickImport(f) },
+			{
+				label: 'Export (mbox)',
+				run: () =>
+					(location.href = `/api/folders/export?${new URLSearchParams({ folder: f.path })}`)
+			}
+		);
+	}
 	if (!f.special) {
+		out.push({ label: 'Hide from this list', run: () => hide(f) });
 		out.push({ label: 'Rename…', run: () => startRename(f) });
 		if (!hasChildren(f))
 			out.push('separator', { label: 'Delete folder', danger: true, run: () => remove(f) });
@@ -257,7 +314,7 @@ async function logout() {
 
 	<ul aria-busy={!app.folders.length}>
 		{#if !app.folders.length}<li><Skeleton kind="folders" count={5} /></li>{/if}
-		{#each app.folders as f (f.path)}
+		{#each shownFolders as f (f.path)}
 			{#if edit?.mode === 'rename' && edit.folder.path === f.path}
 				{@render editor(depth(f))}
 			{:else}
@@ -306,6 +363,27 @@ async function logout() {
 			{@render editor(0)}
 		{/if}
 	</ul>
+
+	<div class="heading labels-head"><span>Labels</span></div>
+	<ul class="labels" aria-label="Labels">
+		{#each allLabels() as l (l.n)}
+			<li>
+				<a href="/mail?{new URLSearchParams({ f: 'INBOX', q: `label:${l.n}`, scope: 'all' })}" onclick={() => (app.drawer = false)}
+					><span class="ldot" style:background={l.color}></span><span class="name">{l.name}</span></a
+				>
+			</li>
+		{/each}
+	</ul>
+	<input
+		bind:this={importInput}
+		type="file"
+		multiple
+		accept=".eml,.mbox,.zip,message/rfc822,application/mbox,application/zip"
+		class="sr-only"
+		tabindex="-1"
+		aria-hidden="true"
+		onchange={(e) => importFiles(e.currentTarget.files)}
+	/>
 
 	<div class="links">
 		{#if scheduled > 0}
@@ -479,6 +557,21 @@ async function logout() {
 	}
 	li:hover .count {
 		visibility: hidden;
+	}
+	ul.labels {
+		flex: none;
+		overflow: visible;
+	}
+	.labels a {
+		height: 28px;
+		font-size: 13px;
+	}
+	.ldot {
+		flex: none;
+		width: 10px;
+		height: 10px;
+		margin: 0 3px;
+		border-radius: 50%;
 	}
 	.links {
 		display: flex;

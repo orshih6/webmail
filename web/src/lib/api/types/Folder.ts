@@ -9,4 +9,8 @@ path: string,
 /**
  * Human-readable leaf name.
  */
-name: string, delimiter: string | null, special: Special | null, selectable: boolean, total: number, unread: number, };
+name: string, delimiter: string | null, special: Special | null, selectable: boolean, 
+/**
+ * Shown in the folder list (IMAP subscription). Inbox and special folders always are.
+ */
+subscribed: boolean, total: number, unread: number, };

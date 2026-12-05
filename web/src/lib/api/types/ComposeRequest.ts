@@ -38,4 +38,12 @@ receipt: boolean,
 /**
  * Send later: RFC 3339. Absent sends now.
  */
-send_at: string | null, };
+send_at: string | null, 
+/**
+ * 1 high, 3 normal (no header), 5 low.
+ */
+priority: number | null, 
+/**
+ * Messages attached whole, as .eml (forward as attachment).
+ */
+attach_messages: Array<MessageRef>, };

@@ -6,11 +6,12 @@ import type { Folder } from '$lib/api/types/Folder';
 import type { Prefs } from '$lib/api/types/Prefs';
 import type { SessionInfo } from '$lib/api/types/SessionInfo';
 import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
+import { forgetMessages } from '$lib/components/MessageView.svelte';
 import ReauthDialog from '$lib/components/ReauthDialog.svelte';
 import Sidebar from '$lib/components/Sidebar.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import { newMail } from '$lib/notify';
-import { app, applyTheme, fail } from '$lib/state.svelte';
+import { app, applyTheme, clearComposeBackups, fail } from '$lib/state.svelte';
 
 let { children } = $props();
 let ready = $state(false);
@@ -89,6 +90,52 @@ $effect(() => {
 		events?.close();
 		clearTimeout(timer);
 		window.removeEventListener('focus', onFocus);
+	};
+});
+
+// Auto sign-out after the chosen idle time. Activity in any tab counts (shared through
+// localStorage); the server enforces the same limit on the session.
+$effect(() => {
+	const minutes = app.prefs.auto_logout_minutes;
+	if (!ready || !minutes) return;
+	const KEY = 'last-activity';
+	let last = 0;
+	const mark = () => {
+		const now = Date.now();
+		if (now - last < 10_000) return;
+		last = now;
+		try {
+			localStorage.setItem(KEY, String(now));
+		} catch {}
+	};
+	mark();
+	const events = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+	for (const ev of events) window.addEventListener(ev, mark, { passive: true });
+	const timer = setInterval(async () => {
+		let shared = last;
+		try {
+			shared = Math.max(last, Number(localStorage.getItem(KEY)) || 0);
+		} catch {}
+		if (Date.now() - shared < minutes * 60_000) return;
+		clearInterval(timer);
+		clearComposeBackups();
+		forgetMessages();
+		// Leave first (clearing the account here would fire the plain redirect to /login
+		// below), then forget the account; a late 401 stays on this page (api client).
+		const csrf = app.csrf;
+		await goto(`/login?idle=${minutes}`, { replaceState: true });
+		app.email = '';
+		app.folders = [];
+		fetch('/api/logout', {
+			method: 'POST',
+			headers: { 'x-csrf-token': csrf, 'content-type': 'application/json' },
+			body: '{}',
+			keepalive: true
+		}).catch(() => {});
+	}, 20_000);
+	return () => {
+		clearInterval(timer);
+		for (const ev of events) window.removeEventListener(ev, mark);
 	};
 });
 

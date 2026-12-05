@@ -99,6 +99,7 @@ export async function resetAccount(email, password) {
       vacation: { enabled: false, subject: '', body: '', start: null, end: null, zone: null, days: null, addresses: [] }
     });
   const folders = (await api('GET', '/api/folders')).filter((f) => !f.special && f.path !== 'INBOX');
+  for (const f of folders) if (!f.subscribed) await api('POST', '/api/folders/subscribe', { folder: f.path, subscribed: true });
   folders.sort((a, b) => b.path.length - a.path.length); // children first
   for (const f of folders) await api('POST', '/api/folders/delete', { folder: f.path });
   await api('POST', '/api/logout', {});
@@ -107,6 +108,7 @@ export async function resetAccount(email, password) {
 export async function resetAll() {
   await resetAccount('alice@example.test', 'alicepass');
   await resetAccount('bob@example.test', 'bobpass');
+  await resetAccount('dave@example.test', 'davepass');
 }
 
 export function finish(name, problems) {

@@ -177,6 +177,14 @@ pub async fn folders(s: &mut Session) -> AppResult<Vec<Folder>> {
     // STATUS on the selected mailbox answers from this session's last view of it (Dovecot
     // does): new mail wouldn't count until the next SELECT. Nothing selected, it's current.
     let _ = s.run_command_and_check_ok("UNSELECT").await;
+    let subscribed: Vec<String> = s
+        .lsub(Some(""), Some("*"))
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?
+        .iter()
+        .map(|n| n.name().to_owned())
+        .collect();
     let mut out = Vec::new();
     for l in list(s).await? {
         let (total, unread) = if l.selectable {
@@ -193,6 +201,7 @@ pub async fn folders(s: &mut Session) -> AppResult<Vec<Folder>> {
             Some(d) => l.path.rsplit(d.as_str()).next().unwrap_or(&l.path),
             None => &l.path,
         };
+        let shown = l.special.is_some() || subscribed.contains(&l.path);
         out.push(Folder {
             name: if l.special == Some(Special::Inbox) {
                 "Inbox".to_owned()
@@ -201,6 +210,7 @@ pub async fn folders(s: &mut Session) -> AppResult<Vec<Folder>> {
             },
             path: l.path,
             delimiter: l.delimiter,
+            subscribed: shown,
             special: l.special,
             selectable: l.selectable,
             total,
@@ -296,6 +306,16 @@ fn already_exists(e: async_imap::error::Error) -> AppError {
     }
 }
 
+/// Shows or hides a folder in the folder list (IMAP SUBSCRIBE / UNSUBSCRIBE).
+pub async fn set_subscribed(s: &mut Session, path: &str, on: bool) -> AppResult<()> {
+    if on {
+        s.subscribe(path).await?;
+    } else {
+        s.unsubscribe(path).await?;
+    }
+    Ok(())
+}
+
 /// Marks every message in the folder read.
 pub async fn mark_all_read(s: &mut Session, folder: &str) -> AppResult<()> {
     let mb = select(s, folder).await?;
@@ -329,19 +349,107 @@ fn literal(s: &str) -> AppResult<String> {
     Ok(format!("{{{}+}}\r\n{}", s.len(), s))
 }
 
-/// SEARCH criteria for the search box: every word must match somewhere.
-pub fn search_criteria(q: &str) -> AppResult<String> {
-    let words: Vec<&str> = q.split_whitespace().take(8).collect();
-    if words.is_empty() {
+/// Words of a search, keeping "quoted phrases" (and `from:"two words"`) together.
+fn search_terms(q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in q.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn imap_date(v: &str, op: &str) -> AppResult<String> {
+    chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d")
+        .map(|d| d.format("%-d-%b-%Y").to_string())
+        .map_err(|_| AppError::BadRequest(format!("{op}: dates are YYYY-MM-DD")))
+}
+
+fn size_bytes(v: &str, op: &str) -> AppResult<u64> {
+    let v = v.trim().to_ascii_uppercase();
+    let (num, mult) = match v.chars().last() {
+        Some('K') => (&v[..v.len() - 1], 1024),
+        Some('M') => (&v[..v.len() - 1], 1024 * 1024),
+        Some('G') => (&v[..v.len() - 1], 1024 * 1024 * 1024),
+        _ => (v.as_str(), 1),
+    };
+    num.trim()
+        .parse::<u64>()
+        .map(|n| n.saturating_mul(mult))
+        .map_err(|_| AppError::BadRequest(format!("{op}: sizes are like 500K or 5M")))
+}
+
+/// SEARCH criteria for the search box. Plain words must each match somewhere (from, to,
+/// subject or body); operators narrow it: `from:` `to:` `cc:` `subject:` `body:`,
+/// `has:attachment`, `is:unread|read|starred|unstarred|answered`, `before:` / `after:`
+/// (YYYY-MM-DD), `larger:` / `smaller:` (5M, 200K), `label:` (a label's name or 1–5).
+/// `labels` are the user's label names, in order.
+pub fn search_criteria(q: &str, labels: &[String]) -> AppResult<String> {
+    let terms = search_terms(q);
+    if terms.is_empty() {
         return Ok("ALL".to_owned());
     }
+    if terms.len() > 12 {
+        return Err(AppError::BadRequest("too many search terms".into()));
+    }
     let mut parts = Vec::new();
-    for w in words {
-        let l = literal(w)?;
-        parts.push(format!(
-            "OR OR OR FROM {l} TO {l} SUBJECT {l} BODY {l}",
-            l = l
-        ));
+    for t in &terms {
+        let (op, v) = match t.split_once(':') {
+            Some((op, v)) if !v.is_empty() => (op.to_ascii_lowercase(), v),
+            _ => (String::new(), t.as_str()),
+        };
+        let part = match op.as_str() {
+            "from" | "to" | "cc" | "subject" | "body" => {
+                format!("{} {}", op.to_ascii_uppercase(), literal(v)?)
+            }
+            "has" if v.eq_ignore_ascii_case("attachment") => {
+                "HEADER Content-Type \"multipart/mixed\"".to_owned()
+            }
+            "is" => match v.to_ascii_lowercase().as_str() {
+                "unread" => "UNSEEN".into(),
+                "read" => "SEEN".into(),
+                "starred" => "FLAGGED".into(),
+                "unstarred" => "UNFLAGGED".into(),
+                "answered" | "replied" => "ANSWERED".into(),
+                _ => return Err(AppError::BadRequest(format!("unknown is:{v}"))),
+            },
+            "before" => format!("BEFORE {}", imap_date(v, "before")?),
+            "after" | "since" => format!("SINCE {}", imap_date(v, "after")?),
+            "larger" => format!("LARGER {}", size_bytes(v, "larger")?),
+            "smaller" => format!("SMALLER {}", size_bytes(v, "smaller")?),
+            "label" => {
+                let n = v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=5).contains(n))
+                    .or_else(|| {
+                        labels
+                            .iter()
+                            .position(|l| l.eq_ignore_ascii_case(v))
+                            .map(|i| i as u8 + 1)
+                    })
+                    .ok_or_else(|| AppError::BadRequest(format!("no label called “{v}”")))?;
+                format!("KEYWORD {}", label_keyword(n)?)
+            }
+            // Anything else (including "re:" in a subject) is just text.
+            _ => {
+                let l = literal(t)?;
+                format!("OR OR OR FROM {l} TO {l} SUBJECT {l} BODY {l}")
+            }
+        };
+        parts.push(part);
     }
     Ok(parts.join(" "))
 }
@@ -484,6 +592,9 @@ pub fn uid_set(uids: &[u32]) -> AppResult<String> {
         .join(","))
 }
 
+/// Set once the user unsubscribed from the message's list.
+pub const UNSUBSCRIBED: &str = "$Unsubscribed";
+
 /// RFC 3503: a read receipt was sent (or declined) for this message.
 pub const MDN_SENT: &str = "$MDNSent";
 
@@ -494,6 +605,22 @@ pub fn invite_keyword(r: InviteReply) -> &'static str {
         InviteReply::Tentative => "$InviteTentative",
         InviteReply::Declined => "$InviteDeclined",
     }
+}
+
+/// `$label1`…`$label5`: Thunderbird's label keywords, so labels are shared with it.
+pub fn label_keyword(n: u8) -> AppResult<String> {
+    if !(1..=5).contains(&n) {
+        return Err(AppError::BadRequest("labels are 1 to 5".into()));
+    }
+    Ok(format!("$label{n}"))
+}
+
+fn label_of(keyword: &str) -> Option<u8> {
+    let n: u8 = keyword
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("$label"))
+        .and_then(|_| keyword[6..].parse().ok())?;
+    (1..=5).contains(&n).then_some(n)
 }
 
 fn invite_reply_of(keyword: &str) -> Option<InviteReply> {
@@ -516,9 +643,12 @@ fn flags_of(f: &async_imap::types::Fetch) -> Flags {
             Flag::Draft => out.draft = true,
             Flag::Custom(c) if c.eq_ignore_ascii_case("$Forwarded") => out.forwarded = true,
             Flag::Custom(c) if c.eq_ignore_ascii_case(MDN_SENT) => out.mdn_sent = true,
+            Flag::Custom(c) if c.eq_ignore_ascii_case(UNSUBSCRIBED) => out.unsubscribed = true,
             Flag::Custom(c) => {
                 if let Some(r) = invite_reply_of(&c) {
                     out.invite_reply = Some(r);
+                } else if let Some(n) = label_of(&c) {
+                    out.labels |= 1 << (n - 1);
                 }
             }
             _ => {}
@@ -529,7 +659,8 @@ fn flags_of(f: &async_imap::types::Fetch) -> Flags {
 
 /// Only the header fields a list row shows (a fraction of a full header block).
 const LIST_FETCH: &str = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS \
-     (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])";
+     (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE \
+     X-PRIORITY IMPORTANCE PRIORITY)])";
 
 /// List rows for `uids`, returned in the order given.
 pub async fn summaries(s: &mut Session, uids: &[u32]) -> AppResult<Vec<MessageSummary>> {
@@ -564,6 +695,7 @@ pub async fn summaries(s: &mut Session, uids: &[u32]) -> AppResult<Vec<MessageSu
                 thread_key: mime::thread_key(&hdr, uid),
                 message_id: hdr.message_id().map(str::to_owned),
                 depth: mime::depth(&hdr),
+                priority: mime::priority(&hdr),
             })
         })
         .collect();
@@ -704,6 +836,28 @@ mod tests {
     }
 
     #[test]
+    fn search_operators() {
+        let labels: Vec<String> = crate::types::DEFAULT_LABELS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let c = search_criteria(
+            "from:\"Bat E\" has:attachment is:unread after:2026-01-05 larger:2M label:work invoice",
+            &labels,
+        )
+        .unwrap();
+        assert_eq!(
+            c,
+            "FROM {5+}\r\nBat E HEADER Content-Type \"multipart/mixed\" UNSEEN SINCE 5-Jan-2026 LARGER 2097152 KEYWORD $label2 OR OR OR FROM {7+}\r\ninvoice TO {7+}\r\ninvoice SUBJECT {7+}\r\ninvoice BODY {7+}\r\ninvoice"
+        );
+        assert!(search_criteria("before:yesterday", &labels).is_err());
+        assert!(search_criteria("label:nope", &labels).is_err());
+        assert_eq!(search_criteria("", &labels).unwrap(), "ALL");
+        assert_eq!(label_of("$Label3"), Some(3));
+        assert_eq!(label_of("$label9"), None);
+    }
+
+    #[test]
     fn thread_criteria_or_chain() {
         let c = thread_criteria("r@x", &["r@x".into(), "a@x".into()]).unwrap();
         assert_eq!(
@@ -733,12 +887,12 @@ mod tests {
 
     #[test]
     fn search_uses_literals() {
-        assert_eq!(search_criteria("  ").unwrap(), "ALL");
-        let c = search_criteria("hé").unwrap();
+        assert_eq!(search_criteria("  ", &[]).unwrap(), "ALL");
+        let c = search_criteria("hé", &[]).unwrap();
         assert_eq!(
             c,
             "OR OR OR FROM {3+}\r\nhé TO {3+}\r\nhé SUBJECT {3+}\r\nhé BODY {3+}\r\nhé"
         );
-        assert!(search_criteria("x\0y").is_err());
+        assert!(search_criteria("x\0y", &[]).is_err());
     }
 }

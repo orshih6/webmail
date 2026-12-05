@@ -19,4 +19,16 @@ notify_desktop: boolean,
 /**
  * Play a short sound when new mail arrives in Inbox.
  */
-notify_sound: boolean, };
+notify_sound: boolean, 
+/**
+ * Seconds a sent message waits so it can be undone (0 sends at once).
+ */
+undo_send_seconds: number, 
+/**
+ * Names of labels 1…5.
+ */
+labels: Array<string>, 
+/**
+ * Sign out after this many minutes without activity (0: only after 12 idle hours).
+ */
+auto_logout_minutes: number, };

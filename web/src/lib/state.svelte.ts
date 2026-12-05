@@ -11,7 +11,8 @@ export const brand = $state<PublicConfig>({
 	license: 'AGPL-3.0-only',
 	source_url: 'https://github.com/orshih6/webmail',
 	filters: false,
-	scheduling: false
+	scheduling: false,
+	password_change: false
 });
 
 /** Page title: "Inbox (3) · Webmail". */
@@ -67,11 +68,16 @@ type Toast = {
 export const toasts = $state<Toast[]>([]);
 let nextToast = 1;
 
-export function toast(text: string, kind: Toast['kind'] = 'info', action?: Toast['action']) {
+export function toast(
+	text: string,
+	kind: Toast['kind'] = 'info',
+	action?: Toast['action'],
+	ms?: number
+) {
 	const id = nextToast++;
 	toasts.push({ id, text, kind, action });
 	// Toasts with an action (Undo) stay long enough to reach for it.
-	setTimeout(() => dismiss(id), action ? 8000 : kind === 'error' ? 7000 : 4000);
+	setTimeout(() => dismiss(id), ms ?? (action ? 8000 : kind === 'error' ? 7000 : 4000));
 }
 
 export function dismiss(id: number) {

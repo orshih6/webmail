@@ -50,6 +50,10 @@ pub async fn login(
     let new = session::create(&st.db, &email, &req.password, st.config.cookie_secure).await?;
     st.pool.put(&new.auth.ukey, imap).await;
     crate::schedule::refresh(&st, &new.auth).await;
+    let idle = crate::settings::prefs(&st.db, &email)
+        .await?
+        .auto_logout_minutes;
+    crate::session::set_idle_limit(&st.db, &email, idle).await?;
     Ok((
         jar.add(new.cookie),
         Json(SessionInfo {

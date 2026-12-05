@@ -18,10 +18,20 @@ import Icon from '$lib/components/Icon.svelte';
 import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import { full } from '$lib/format';
+import { allLabels } from '$lib/labels';
 import { askPermission, permission, test as testAlert } from '$lib/notify';
 import { app, applyTheme, brand, fail, pageTitle, toast } from '$lib/state.svelte';
 
-type Tab = 'general' | 'filters' | 'vacation' | 'identities' | 'responses' | 'contacts' | 'about';
+type Tab =
+	| 'general'
+	| 'filters'
+	| 'vacation'
+	| 'identities'
+	| 'responses'
+	| 'contacts'
+	| 'folders'
+	| 'password'
+	| 'about';
 const tab = $derived((page.url.searchParams.get('tab') ?? 'general') as Tab);
 // Filters and the automatic reply need ManageSieve on the server (brand.filters).
 const tabs = $derived<[Tab, string][]>([
@@ -33,8 +43,10 @@ const tabs = $derived<[Tab, string][]>([
 			] as [Tab, string][])
 		: []),
 	['identities', 'Identities'],
+	['folders', 'Folders'],
 	['responses', 'Saved replies'],
 	['contacts', 'Contacts'],
+	...(brand.password_change ? ([['password', 'Password']] as [Tab, string][]) : []),
 	['about', 'About']
 ]);
 
@@ -580,6 +592,77 @@ async function deleteContact(c: Contact) {
 	}
 }
 
+// ---- Folders: which ones the folder list shows ---------------------------------------------
+async function setShown(path: string, on: boolean) {
+	try {
+		await api('POST', '/folders/subscribe', { folder: path, subscribed: on });
+		const f = app.folders.find((x) => x.path === path);
+		if (f) f.subscribed = on;
+	} catch (e) {
+		fail(e);
+	}
+}
+
+// ---- Password ---------------------------------------------------------------------------
+let pw = $state({ current: '', next: '', again: '' });
+let pwBusy = $state(false);
+async function changePassword(e: SubmitEvent) {
+	e.preventDefault();
+	if (pw.next !== pw.again) {
+		toast('The new passwords don’t match', 'error');
+		return;
+	}
+	pwBusy = true;
+	try {
+		await api('POST', '/password', { current: pw.current, new: pw.next });
+		pw = { current: '', next: '', again: '' };
+		toast('Password changed. Other devices were signed out; sign in there with the new one.');
+	} catch (err) {
+		fail(err);
+	} finally {
+		pwBusy = false;
+	}
+}
+
+// ---- Contacts: vCard import -------------------------------------------------------------------
+let vcardInput = $state<HTMLInputElement>();
+async function importVcards(files: FileList | null) {
+	if (!files?.length) return;
+	const form = new FormData();
+	for (const f of files) form.append('file', f);
+	try {
+		const r = await api<{ imported: number; skipped: number }>('POST', '/contacts/import', form);
+		toast(
+			`${r.imported} contact${r.imported === 1 ? '' : 's'} imported${r.skipped ? `, ${r.skipped} skipped` : ''}`
+		);
+		await loadContacts();
+	} catch (e) {
+		fail(e);
+	} finally {
+		if (vcardInput) vcardInput.value = '';
+	}
+}
+
+// ---- Labels -------------------------------------------------------------------------------
+function renameLabel(i: number, name: string) {
+	const labels = [...app.prefs.labels];
+	labels[i] = name;
+	savePrefs({ labels });
+}
+
+// A "filter messages like this" link from the reader opens a new filter, filled in.
+let prefilled = false;
+$effect(() => {
+	const p = page.url.searchParams;
+	if (tab !== 'filters' || !filters || prefilled || p.get('new') !== 'from') return;
+	prefilled = true;
+	newFilter();
+	if (draft) {
+		draft.name = `From ${p.get('name') || p.get('email')}`;
+		draft.rules = [{ field: 'from', op: 'contains', value: p.get('email') ?? '' }];
+	}
+});
+
 $effect(() => {
 	if (tab === 'identities') loadIdentities();
 	if (tab === 'responses') loadResponses();
@@ -656,6 +739,38 @@ $effect(() => {
 					disabled={!app.prefs.notify_sound && !(app.prefs.notify_desktop && alertPermission === 'granted')}
 					onclick={() => testAlert(app.prefs.notify_desktop, app.prefs.notify_sound)}><Icon name="bell" size={16} /> Test</button
 				>
+			</div>
+			<div class="group">
+				<h2>Sending</h2>
+				<label class="line">
+					<span>Undo send</span>
+					<select class="field small" value={String(app.prefs.undo_send_seconds)} onchange={(e) => savePrefs({ undo_send_seconds: Number(e.currentTarget.value) })}>
+						{#each [[0, 'Off'], [5, '5 seconds'], [10, '10 seconds'], [20, '20 seconds'], [30, '30 seconds']] as [v, label] (v)}<option value={String(v)}>{label}</option>{/each}
+					</select>
+				</label>
+				<p class="hint">After you press Send, the message waits this long so you can undo it. Keep the tab open until it has gone.</p>
+			</div>
+			<div class="group" id="labels">
+				<h2>Labels</h2>
+				<p class="hint">Colour messages with up to five labels (Thunderbird sees the same ones). Rename them here.</p>
+				<div class="label-names">
+					{#each allLabels() as l, i (l.n)}
+						<label class="lname"
+							><span class="ldot" style:background={l.color}></span>
+							<input class="field" value={l.name} maxlength="30" aria-label="Label {l.n} name" onchange={(e) => renameLabel(i, e.currentTarget.value)} /></label
+						>
+					{/each}
+				</div>
+			</div>
+			<div class="group">
+				<h2>Security</h2>
+				<label class="line">
+					<span>Sign out after</span>
+					<select class="field small" value={String(app.prefs.auto_logout_minutes)} onchange={(e) => savePrefs({ auto_logout_minutes: Number(e.currentTarget.value) })}>
+						{#each [[0, 'never (12 idle hours)'], [5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [240, '4 hours']] as [v, label] (v)}<option value={String(v)}>{label}</option>{/each}
+					</select>
+					<span class="hint inline-hint">without activity</span>
+				</label>
 			</div>
 			<div class="group">
 				<h2>Privacy</h2>
@@ -859,6 +974,28 @@ $effect(() => {
 			{:else}
 				<button class="btn" onclick={() => (editingResponse = { id: null, name: '', text: '' })}>+ New saved reply</button>
 			{/if}
+		{:else if tab === 'folders'}
+			<p class="hint">Choose which folders the folder list shows. Hidden folders keep their mail and stay searchable.</p>
+			<ul class="cards folders">
+				{#each app.folders as f (f.path)}
+					<li style:padding-left="{(f.delimiter ? f.path.split(f.delimiter).length - 1 : 0) * 18}px">
+						<div class="card-main"><strong>{f.name}</strong> <span class="sub">{f.total} messages</span></div>
+						{#if f.special}
+							<span class="sub">Always shown</span>
+						{:else}
+							<label class="line"><input type="checkbox" checked={f.subscribed} onchange={(e) => setShown(f.path, e.currentTarget.checked)} /> <span>Show</span></label>
+						{/if}
+					</li>
+				{/each}
+			</ul>
+		{:else if tab === 'password'}
+			<p class="hint">Changes the password of <strong>{app.email}</strong> on the mail server, for every app you read mail with.</p>
+			<form class="editor" onsubmit={changePassword}>
+				<label><span>Current password</span><input class="field" type="password" autocomplete="current-password" bind:value={pw.current} required /></label>
+				<label><span>New password (at least 10 characters)</span><input class="field" type="password" autocomplete="new-password" minlength="10" bind:value={pw.next} required /></label>
+				<label><span>New password again</span><input class="field" type="password" autocomplete="new-password" minlength="10" bind:value={pw.again} required /></label>
+				<div class="row-actions"><button class="btn primary" type="submit" disabled={pwBusy}><Icon name="lock" size={16} /> Change password</button></div>
+			</form>
 		{:else if tab === 'identities'}
 			<p class="hint">
 				Identities change the name people see, where replies go, and your signature. Mail is always
@@ -956,6 +1093,11 @@ $effect(() => {
 					{/if}
 				</div>
 			{/if}
+			<div class="io">
+				<button class="btn" onclick={() => vcardInput?.click()}><Icon name="upload" size={16} /> Import vCard</button>
+				<a class="btn" href="/api/contacts/export{group ? `?group=${group.id}` : ''}" download><Icon name="download" size={16} /> Export {group ? group.name : 'all'}</a>
+				<input bind:this={vcardInput} type="file" accept=".vcf,text/vcard" multiple class="sr-only" tabindex="-1" aria-hidden="true" onchange={(e) => importVcards(e.currentTarget.files)} />
+			</div>
 			<form class="add" onsubmit={addContact}>
 				<input class="field" placeholder="Name" bind:value={newName} aria-label="Name" />
 				<input class="field" type="email" placeholder="email@example.com" required bind:value={newEmail} aria-label="Email" />
@@ -1218,6 +1360,43 @@ $effect(() => {
 	.empty {
 		color: var(--text-faint);
 		border: 0 !important;
+	}
+	.label-names {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+		gap: 8px;
+	}
+	.lname {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.lname .field {
+		height: 32px;
+	}
+	.ldot {
+		flex: none;
+		width: 12px;
+		height: 12px;
+		border-radius: 50%;
+	}
+	.inline-hint {
+		margin: 0;
+	}
+	.folders li {
+		align-items: center;
+	}
+	.folders .line {
+		margin: 0;
+	}
+	.io {
+		display: flex;
+		gap: 8px;
+		flex-wrap: wrap;
+		margin-bottom: 12px;
+	}
+	a.btn {
+		text-decoration: none;
 	}
 	.warn {
 		margin: -4px 0 10px 26px;

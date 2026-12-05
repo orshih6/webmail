@@ -28,6 +28,30 @@ pub async fn prefs(db: &PgPool, owner: &str) -> AppResult<Prefs> {
 pub async fn save_prefs(db: &PgPool, owner: &str, p: &Prefs) -> AppResult<Prefs> {
     let mut p = p.clone();
     p.page_size = p.page_size.clamp(10, 200);
+    p.undo_send_seconds = p.undo_send_seconds.min(30);
+    if !matches!(p.auto_logout_minutes, 0 | 5 | 15 | 30 | 60 | 240) {
+        p.auto_logout_minutes = 0;
+    }
+    // Five labels, each a short line; blanks fall back to the default name.
+    let defaults = crate::types::DEFAULT_LABELS;
+    p.labels = (0..5)
+        .map(|i| {
+            let l: String = p
+                .labels
+                .get(i)
+                .map(|s| s.trim())
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(30)
+                .collect();
+            if l.is_empty() {
+                defaults[i].to_owned()
+            } else {
+                l
+            }
+        })
+        .collect();
     sqlx::query(
         "INSERT INTO prefs (owner, data) VALUES ($1, $2)
          ON CONFLICT (owner) DO UPDATE SET data = EXCLUDED.data",

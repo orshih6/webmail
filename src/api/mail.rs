@@ -62,7 +62,7 @@ pub async fn list(
 ) -> AppResult<Json<MessagePage>> {
     let page = q.page.unwrap_or(1).max(1);
     let page_size = q.page_size.unwrap_or(50).clamp(10, 200);
-    let criteria = filtered(q.q.as_deref(), q.filter.as_deref())?;
+    let criteria = filtered(&st, &auth, q.q.as_deref(), q.filter.as_deref()).await?;
 
     let order = ops::sort_order(
         q.sort.unwrap_or_default(),
@@ -92,8 +92,21 @@ pub async fn list(
 /// At most this many hits from a search across all folders.
 const SEARCH_ALL_LIMIT: usize = 200;
 
-fn filtered(q: Option<&str>, filter: Option<&str>) -> AppResult<String> {
-    let criteria = ops::search_criteria(q.unwrap_or(""))?;
+/// Search criteria for the box and the unread/starred filter. `label:` needs the user's
+/// label names, read only when the query uses it.
+async fn filtered(
+    st: &AppState,
+    auth: &Auth,
+    q: Option<&str>,
+    filter: Option<&str>,
+) -> AppResult<String> {
+    let q = q.unwrap_or("");
+    let labels = if q.to_ascii_lowercase().contains("label:") {
+        settings::prefs(&st.db, &auth.email).await?.labels
+    } else {
+        vec![]
+    };
+    let criteria = ops::search_criteria(q, &labels)?;
     Ok(match filter {
         Some("unread") => format!("UNSEEN {criteria}"),
         Some("flagged") => format!("FLAGGED {criteria}"),
@@ -118,7 +131,7 @@ pub async fn search_all(
     if q.q.trim().is_empty() {
         return Err(AppError::BadRequest("enter something to search for".into()));
     }
-    let criteria = filtered(Some(&q.q), q.filter.as_deref())?;
+    let criteria = filtered(&st, &auth, Some(&q.q), q.filter.as_deref()).await?;
     let mut c = st.pool.get(&auth).await?;
     let folders = ops::folders(c.s()).await?;
     let mut hits = Vec::new();
@@ -318,7 +331,7 @@ const SANDBOX_CSP: &str =
     "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'";
 
 /// RFC 6266 `filename*` value.
-fn disposition(filename: &str) -> String {
+pub(crate) fn disposition(filename: &str) -> String {
     let ascii: String = filename
         .chars()
         .map(|c| {
@@ -353,7 +366,9 @@ pub async fn attachment(
         .await
         .map_err(|e| anyhow::anyhow!(e))?
         .ok_or(AppError::NotFound)?;
-    let inline = q.inline.as_deref() == Some("1") && mime::previewable(&a.content_type);
+    // PDFs open in the browser's own viewer in a new tab, still under the sandbox policy.
+    let inline = q.inline.as_deref() == Some("1")
+        && (mime::previewable(&a.content_type) || a.content_type == "application/pdf");
     let disp = if inline {
         disposition(&a.filename).replacen("attachment", "inline", 1)
     } else {

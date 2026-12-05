@@ -25,7 +25,9 @@ pub async fn set_prefs(
     auth: Auth,
     Json(p): Json<Prefs>,
 ) -> AppResult<Json<Prefs>> {
-    Ok(Json(settings::save_prefs(&st.db, &auth.email, &p).await?))
+    let saved = settings::save_prefs(&st.db, &auth.email, &p).await?;
+    crate::session::set_idle_limit(&st.db, &auth.email, saved.auto_logout_minutes).await?;
+    Ok(Json(saved))
 }
 
 pub async fn identities(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Identity>>> {

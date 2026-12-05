@@ -20,6 +20,7 @@ import Skeleton from '$lib/components/Skeleton.svelte';
 import Spinner from '$lib/components/Spinner.svelte';
 import { display, folderUrl, fullList, longDate, size } from '$lib/format';
 import { laterOptions, when } from '$lib/later';
+import { queueSend, type Snapshot, takeReturned } from '$lib/outbox';
 import {
 	app,
 	brand,
@@ -32,7 +33,7 @@ import {
 	toast
 } from '$lib/state.svelte';
 
-type Mode = 'new' | 'reply' | 'all' | 'forward' | 'draft';
+type Mode = 'new' | 'reply' | 'all' | 'forward' | 'attach' | 'draft';
 // State, not constants: restoring a backed-up message can turn a new compose into a reply.
 let mode = $state((page.url.searchParams.get('mode') ?? 'new') as Mode);
 const srcFolder = page.url.searchParams.get('f');
@@ -47,6 +48,10 @@ let bcc = $state('');
 let showCc = $state(false);
 /** Ask the recipient for a read receipt. */
 let receipt = $state(false);
+/** 1 high, 3 normal, 5 low. */
+let priority = $state(3);
+/** Forward as attachment: messages attached whole. */
+let attach = $state<{ ref: MessageRef; name: string }[]>([]);
 let responses = $state<Response[]>([]);
 /** "Pick date & time" for send later: the datetime-local value while it is open. */
 let picking = $state<string | null>(null);
@@ -186,6 +191,9 @@ async function prefill(d: MessageDetail) {
 		inReplyTo = d.message_id;
 		references = ids;
 		text = `\n\nOn ${longDate(d.date)}, ${display(d.from)} wrote:\n${quote(body)}\n`;
+	} else if (mode === 'attach') {
+		subject = prefix('Fwd:', d.subject);
+		attach = source ? [{ ref: source, name: `${d.subject || 'message'}.eml` }] : [];
 	} else if (mode === 'forward') {
 		subject = prefix('Fwd:', d.subject);
 		kept = d.attachments;
@@ -223,6 +231,14 @@ async function prefill(d: MessageDetail) {
 $effect(() => {
 	(async () => {
 		const ids = api<Identity[]>('GET', '/identities').catch(() => [] as Identity[]);
+		// Back from Undo (or a failed send): exactly what was written, attachments too.
+		const back = page.url.searchParams.get('returned') ? takeReturned() : null;
+		if (back) {
+			identities = await ids;
+			applySnapshot(back);
+			ready = true;
+			return;
+		}
 		if (source && mode !== 'new') {
 			try {
 				await prefill(
@@ -252,7 +268,7 @@ $effect(() => {
 		if (b && Date.now() - b.savedAt < 30 * 24 * 3600 * 1000) offer = b;
 		ready = true;
 		queueMicrotask(() => {
-			if (mode === 'forward' || !to) return toEl?.focus();
+			if (mode === 'forward' || mode === 'attach' || !to) return toEl?.focus();
 			if (rich) return editor?.focus();
 			bodyEl?.focus();
 			bodyEl?.setSelectionRange(0, 0);
@@ -347,12 +363,85 @@ function request(): ComposeRequest {
 		in_reply_to: inReplyTo,
 		references,
 		reply_of: (mode === 'reply' || mode === 'all') && source ? source : null,
-		forward_of: mode === 'forward' && source ? source : null,
+		forward_of: (mode === 'forward' || mode === 'attach') && source ? source : null,
 		draft,
 		identity: identityId ? Number(identityId) : null,
 		receipt,
-		send_at: null
+		send_at: null,
+		priority: priority === 3 ? null : priority,
+		attach_messages: attach.map((a) => a.ref)
 	};
+}
+
+// ---- Undo send ----------------------------------------------------------------------------
+const SNAP_KEYS = [
+	'mode',
+	'source',
+	'to',
+	'cc',
+	'bcc',
+	'showCc',
+	'subject',
+	'text',
+	'html',
+	'rich',
+	'uploads',
+	'kept',
+	'inReplyTo',
+	'references',
+	'draft',
+	'identityId',
+	'receipt',
+	'priority',
+	'attach'
+] as const;
+
+function snapshot(): Snapshot {
+	return $state.snapshot({
+		mode,
+		source,
+		to,
+		cc,
+		bcc,
+		showCc,
+		subject,
+		text,
+		html,
+		rich,
+		uploads,
+		kept,
+		inReplyTo,
+		references,
+		draft,
+		identityId,
+		receipt,
+		priority,
+		attach
+	}) as Snapshot;
+}
+
+function applySnapshot(s: Snapshot) {
+	const v = s as Record<(typeof SNAP_KEYS)[number], never>;
+	mode = v.mode;
+	source = v.source;
+	to = v.to;
+	cc = v.cc;
+	bcc = v.bcc;
+	showCc = v.showCc;
+	subject = v.subject;
+	text = v.text;
+	html = v.html;
+	rich = v.rich;
+	uploads = v.uploads;
+	kept = v.kept;
+	inReplyTo = v.inReplyTo;
+	references = v.references;
+	draft = v.draft;
+	identityId = v.identityId;
+	receipt = v.receipt;
+	priority = v.priority;
+	attach = v.attach;
+	dirty = true;
 }
 
 // ---- Saved replies ------------------------------------------------------------------------
@@ -458,6 +547,17 @@ async function send() {
 		return;
 	}
 	if (!subject.trim() && !confirm('Send without a subject?')) return;
+	const delay = app.prefs.undo_send_seconds;
+	if (delay > 0) {
+		// Leave now; the outbox sends it in `delay` seconds unless the user undoes.
+		const req = request();
+		const snap = snapshot();
+		if (rich) req.text = editor?.text() ?? req.text;
+		dirty = false;
+		queueSend(req, snap, delay, () => goto('/mail/compose?returned=1'));
+		close();
+		return;
+	}
 	sending = true;
 	try {
 		await api('POST', '/send', request());
@@ -591,7 +691,14 @@ function onkey(e: KeyboardEvent) {
 }
 
 const title = $derived(
-	{ new: 'New message', reply: 'Reply', all: 'Reply all', forward: 'Forward', draft: 'Draft' }[mode]
+	{
+		new: 'New message',
+		reply: 'Reply',
+		all: 'Reply all',
+		forward: 'Forward',
+		attach: 'Forward as attachment',
+		draft: 'Draft'
+	}[mode]
 );
 </script>
 
@@ -663,8 +770,14 @@ const title = $derived(
 			{/if}
 		</div>
 
-		{#if kept.length || uploads.length || uploading}
+		{#if kept.length || uploads.length || uploading || attach.length}
 			<ul class="files">
+				{#each attach as a (a.ref.uid)}
+					<li>
+						<Icon name="mail" size={14} /><span class="fname">{a.name}</span>
+						<button aria-label="Remove {a.name}" onclick={() => (attach = attach.filter((x) => x !== a))}><Icon name="x" size={14} /></button>
+					</li>
+				{/each}
 				{#each kept as a (a.index)}
 					<li>
 						<Icon name="clip" size={14} /><span class="fname">{a.filename}</span><span class="fsize">{size(a.size)}</span>
@@ -726,6 +839,11 @@ const title = $derived(
 					{#snippet trigger()}<Icon name="quote" size={16} />{/snippet}
 				</Menu>
 			</span>
+			<select class="prio" bind:value={priority} aria-label="Priority" title="Priority">
+				<option value={3}>Normal priority</option>
+				<option value={1}>High priority</option>
+				<option value={5}>Low priority</option>
+			</select>
 			<label class="opt" title="Ask the recipient to confirm they opened it">
 				<input type="checkbox" bind:checked={receipt} /> Read receipt
 			</label>
@@ -904,6 +1022,15 @@ const title = $derived(
 	.send-group:has(.later) .send {
 		border-top-right-radius: 0;
 		border-bottom-right-radius: 0;
+	}
+	.prio {
+		height: 32px;
+		padding: 0 6px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg);
+		color: var(--text-soft);
+		font-size: 13px;
 	}
 	.opt {
 		display: flex;

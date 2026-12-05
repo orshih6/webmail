@@ -33,6 +33,8 @@ cd web && pnpm lint && pnpm check
 dev/up.sh && source dev/dev.env
 cargo run                                          # sign in as alice@example.test / alicepass
 WEBMAIL_IT=1 cargo test --test integration         # full API flow, incl. SMTP and IDLE
+WEBMAIL_IT=1 cargo test --test account             # password change + auto sign-out (dave@):
+                                                   # its own binary, never in parallel with the above
 e2e/run.sh                                         # browser walkthroughs (needs `cargo run` up)
 dev/seed-large.py 20000 && node e2e/bench.mjs      # big-mailbox timings (carol@example.test)
 dev/seed-demo.py && node e2e/screenshots.mjs       # README screenshots (jane@example.test)
@@ -81,8 +83,15 @@ result — CI fails if it is stale. Never edit those files by hand.
   `frame-ancestors`, and only when a handler set no CSP of its own (`if_not_present`):
   responses carrying message bytes (attachments, view source, print) set a stricter
   `sandbox` policy and must never be overridden.
-- **Only raster images render inline** (`mime::previewable`: png/jpeg/gif/webp). SVG and
-  everything else is download-only.
+- **Only raster images render inline** (`mime::previewable`: png/jpeg/gif/webp). PDFs open in
+  a new tab in the browser's own viewer, still under the `sandbox` policy (Chrome's viewer
+  works there). SVG and everything else is download-only.
+- **Requests a message can trigger stay off the private network.** One-click unsubscribe
+  (`api/tools.rs::one_click`) POSTs only to https on a public address, pinned to the address
+  it checked (no DNS rebinding), with no redirects. Never fetch a URL from mail any other way.
+- **Changing the password** goes through PASSWORD_API_URL (dms-admin's `PATCH /users/{email}`,
+  bearer PASSWORD_API_KEY) only after the current password matches the session's; then every
+  session of the account ends and this browser gets a new one.
 - Unknown `/api/*` paths are 404, never the SPA fallback.
 - **Newest first is sort-then-reverse**, not `SORT (REVERSE ARRIVAL)`: servers break ties
   by ascending sequence number even under REVERSE (`ops::sort_order`).

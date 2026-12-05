@@ -1,5 +1,6 @@
 <script lang="ts">
 import { goto } from '$app/navigation';
+import { page } from '$app/state';
 import { api } from '$lib/api/client';
 import type { SessionInfo } from '$lib/api/types/SessionInfo';
 import Spinner from '$lib/components/Spinner.svelte';
@@ -9,6 +10,7 @@ let email = $state('');
 let password = $state('');
 let busy = $state(false);
 let error = $state('');
+const idle = $derived(page.url.searchParams.get('idle'));
 
 async function submit(e: SubmitEvent) {
 	e.preventDefault();
@@ -52,7 +54,9 @@ async function submit(e: SubmitEvent) {
 				bind:value={password}
 			/>
 		</label>
-		{#if error}<p class="error" role="alert">{error}</p>{/if}
+		{#if error}<p class="error" role="alert">{error}</p>{:else if idle}<p class="note" role="status">
+				You were signed out after {idle} minutes without activity.
+			</p>{/if}
 		<button class="btn primary" type="submit" disabled={busy}>
 			{#if busy}<Spinner />{/if}
 			{busy ? 'Signing in…' : 'Sign in'}
@@ -119,6 +123,14 @@ async function submit(e: SubmitEvent) {
 	}
 	.foot a {
 		color: inherit;
+	}
+	.note {
+		margin: 0;
+		padding: 8px 12px;
+		border-radius: var(--radius);
+		background: var(--bg-soft);
+		color: var(--text-soft);
+		font-size: 13px;
 	}
 	.error {
 		margin: 0;

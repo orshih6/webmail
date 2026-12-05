@@ -15,4 +15,8 @@ thread_key: string, message_id: string | null,
  * How many ancestors the message names (References, else In-Reply-To): a reply is
  * always deeper than what it answers, which orders a thread when dates tie.
  */
-depth: number, };
+depth: number, 
+/**
+ * 1 (highest) … 5 (lowest); 3 is normal (X-Priority, or Importance / Priority).
+ */
+priority: number, };

@@ -1658,3 +1658,328 @@ async fn writing_and_reading_extras() {
             .unwrap();
     assert_eq!(left.0, 0, "password dropped when nothing is pending");
 }
+
+async fn raw_of(c: &Client, folder: &str, uid: u64) -> String {
+    let path = format!("/api/message/raw?folder={}&uid={uid}", enc(folder));
+    let res = c.req("GET", &path, None).await;
+    String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+}
+
+/// Priority, forward as attachment, redirect, unsubscribe, labels, search operators, folder
+/// subscriptions, export / import and vCards. (Password and sign-out: tests/account.rs.)
+#[tokio::test]
+async fn tools_and_account() {
+    if std::env::var("WEBMAIL_IT").as_deref() != Ok("1") {
+        eprintln!("skipped: set WEBMAIL_IT=1 with the dev stack running");
+        return;
+    }
+    let config = Config::from_env().unwrap();
+    let pool = db::connect(&config.database_url).await.unwrap();
+    let app = app(AppState::new(config, pool.clone()));
+    let tag: u32 = rand::random();
+    let alice = Client::login(&app, "alice@example.test", "alicepass")
+        .await
+        .unwrap();
+    let bob = Client::login(&app, "bob@example.test", "bobpass")
+        .await
+        .unwrap();
+    let uid = |m: &Value| m["uid"].as_u64().unwrap();
+
+    // ---- Priority: sent as X-Priority/Importance, shown on the row and the message.
+    let mut m = compose("bob@example.test", &format!("urgent {tag}"), "now");
+    m["priority"] = json!(1);
+    alice.post("/api/send", m).await;
+    let u = bob.wait_for("INBOX", &format!("urgent {tag}")).await;
+    assert_eq!(u["priority"], 1);
+    let raw = raw_of(&bob, "INBOX", uid(&u)).await;
+    assert!(
+        raw.contains("X-Priority: 1 (Highest)") && raw.contains("Importance: high"),
+        "{raw}"
+    );
+
+    // ---- Redirect: arrives unchanged, with Resent-* on top.
+    bob.post(
+        "/api/messages/redirect",
+        json!({"folder": "INBOX", "uid": uid(&u), "to": "alice@example.test"}),
+    )
+    .await;
+    let back = alice.wait_for("INBOX", &format!("urgent {tag}")).await;
+    let raw = raw_of(&alice, "INBOX", uid(&back)).await;
+    assert!(
+        raw.contains("Resent-From: bob@example.test") && raw.contains("X-Priority: 1"),
+        "{raw}"
+    );
+
+    // ---- Forward as attachment: the original rides along as message/rfc822.
+    let mut f = compose(
+        "alice@example.test",
+        &format!("fwd att {tag}"),
+        "see attached",
+    );
+    f["attach_messages"] = json!([{"folder": "INBOX", "uid": uid(&u)}]);
+    bob.post("/api/send", f).await;
+    let got = alice.wait_for("INBOX", &format!("fwd att {tag}")).await;
+    let d = alice
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&got)))
+        .await;
+    let att = &d["attachments"][0];
+    assert_eq!(att["content_type"], "message/rfc822");
+    assert_eq!(att["filename"], format!("urgent {tag}.eml"));
+
+    // ---- Labels: keyword on the message, searchable by name.
+    bob.post(
+        "/api/messages/label",
+        json!({"folder": "INBOX", "uids": [uid(&u)], "label": 2, "value": true}),
+    )
+    .await;
+    let hits = bob.list("INBOX", &format!("label:work urgent {tag}")).await;
+    assert_eq!(hits.len(), 1, "label:work");
+    assert_eq!(hits[0]["flags"]["labels"], 2);
+    let res = bob
+        .req("GET", "/api/messages?folder=INBOX&q=label:nope", None)
+        .await;
+    assert_eq!(res.status(), 400);
+
+    // ---- Search operators.
+    assert_eq!(
+        bob.list(
+            "INBOX",
+            &format!("from:alice subject:\"urgent {tag}\" is:unread")
+        )
+        .await
+        .len(),
+        1
+    );
+    assert!(
+        bob.list("INBOX", &format!("from:carol subject:\"urgent {tag}\""))
+            .await
+            .is_empty()
+    );
+    assert!(
+        bob.list("INBOX", &format!("urgent {tag} before:2000-01-01"))
+            .await
+            .is_empty()
+    );
+
+    // ---- Unsubscribe: a mailto list gets an email; a one-click link to a private address is
+    // refused; a plain web link is handed back to open.
+    let lists = [
+        (
+            format!("list mail {tag}"),
+            format!("<mailto:alice@example.test?subject=unsub%20{tag}>"),
+            None,
+        ),
+        (
+            format!("list private {tag}"),
+            "<https://127.0.0.1/unsub>".to_owned(),
+            Some("List-Unsubscribe=One-Click"),
+        ),
+        (
+            format!("list web {tag}"),
+            "<http://lists.example.test/unsub>".to_owned(),
+            None,
+        ),
+    ];
+    let mut smtp_msgs = vec![];
+    for (subject, lu, post) in &lists {
+        let mut raw = format!(
+            "From: List <alice@example.test>\r\nTo: bob@example.test\r\nSubject: {subject}\r\nDate: {}\r\nMessage-ID: <{subject}@t>\r\nList-Unsubscribe: {lu}\r\n",
+            chrono::Utc::now().to_rfc2822()
+        )
+        .replace(' ', " ");
+        if let Some(p) = post {
+            raw.push_str(&format!("List-Unsubscribe-Post: {p}\r\n"));
+        }
+        raw.push_str("\r\nnews\r\n");
+        smtp_msgs.push(raw);
+    }
+    for raw in &smtp_msgs {
+        let cfg = Config::from_env().unwrap();
+        webmail::compose::send_raw(
+            &cfg,
+            "alice@example.test",
+            "alicepass",
+            Some("alice@example.test"),
+            &["bob@example.test".into()],
+            raw.as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+    let lm = bob.wait_for("INBOX", &lists[0].0).await;
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&lm)))
+        .await;
+    assert_eq!(
+        d["unsubscribe"]["mailto"],
+        format!("mailto:alice@example.test?subject=unsub%20{tag}")
+    );
+    let r = json_body(
+        bob.req(
+            "POST",
+            "/api/messages/unsubscribe",
+            Some(json!({"folder": "INBOX", "uid": uid(&lm)})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(r["outcome"], "done");
+    alice.wait_for("INBOX", &format!("unsub {tag}")).await;
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&lm)))
+        .await;
+    assert_eq!(d["flags"]["unsubscribed"], true);
+    let lp = bob.wait_for("INBOX", &lists[1].0).await;
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={}", uid(&lp)))
+        .await;
+    assert_eq!(d["unsubscribe"]["one_click"], true);
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/unsubscribe",
+            Some(json!({"folder": "INBOX", "uid": uid(&lp)})),
+        )
+        .await;
+    assert_eq!(res.status(), 400, "private address refused");
+    let lw = bob.wait_for("INBOX", &lists[2].0).await;
+    let r = json_body(
+        bob.req(
+            "POST",
+            "/api/messages/unsubscribe",
+            Some(json!({"folder": "INBOX", "uid": uid(&lw)})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(r["outcome"], "open");
+    assert_eq!(r["url"], "http://lists.example.test/unsub");
+
+    // ---- Export (zip of .eml, folder mbox) and import into a new folder.
+    let ids = format!("{},{}", uid(&u), uid(&lm));
+    let res = bob
+        .req(
+            "GET",
+            &format!("/api/messages/export?folder=INBOX&uids={ids}"),
+            None,
+        )
+        .await;
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(zip.len(), 2);
+    let folder = format!("Imported {tag}");
+    bob.post(
+        "/api/folders/create",
+        json!({"parent": null, "name": folder}),
+    )
+    .await;
+    let fs = bob.get("/api/folders").await;
+    let path = fs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == folder.as_str())
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mbox = {
+        let res = bob
+            .req("GET", "/api/folders/export?folder=Drafts", None)
+            .await;
+        assert_eq!(res.status(), 200);
+        res.into_body().collect().await.unwrap().to_bytes().to_vec()
+    };
+    assert!(mbox.is_empty() || mbox.starts_with(b"From "));
+    let my_mbox = format!(
+        "From a@x Thu Jan  1 00:00:00 2026\nFrom: a@x\nSubject: imp one {tag}\nDate: Thu, 1 Jan 2026 00:00:00 +0000\n\nFrom here\n\nFrom b@x Thu Jan  1 00:00:00 2026\nFrom: b@x\nSubject: imp two {tag}\nDate: Thu, 1 Jan 2026 00:00:00 +0000\n\nhi\n"
+    );
+    let boundary = "Bnd";
+    let mut form = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"folder\"\r\n\r\n{path}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.mbox\"\r\nContent-Type: application/mbox\r\n\r\n").into_bytes();
+    form.extend_from_slice(my_mbox.as_bytes());
+    form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let res = bob
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/messages/import")
+                .header(header::COOKIE, &bob.cookie)
+                .header("x-csrf-token", &bob.csrf)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let r = json_body(res).await;
+    assert_eq!(r["imported"], 2, "{r}");
+    bob.wait_for(&path, &format!("imp two {tag}")).await;
+
+    // ---- Folder subscriptions: hidden, then shown again.
+    bob.post(
+        "/api/folders/subscribe",
+        json!({"folder": path, "subscribed": false}),
+    )
+    .await;
+    let fs = bob.get("/api/folders").await;
+    assert_eq!(
+        fs.as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == path.as_str())
+            .unwrap()["subscribed"],
+        false
+    );
+    bob.post(
+        "/api/folders/subscribe",
+        json!({"folder": path, "subscribed": true}),
+    )
+    .await;
+    bob.post("/api/folders/delete", json!({"folder": path}))
+        .await;
+
+    // ---- vCards: export what you have, import adds contacts.
+    let vcf = format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Vee {tag}\r\nEMAIL:vee{tag}@example.test\r\nEND:VCARD\r\n"
+    );
+    let mut form = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"c.vcf\"\r\nContent-Type: text/vcard\r\n\r\n{vcf}\r\n--{boundary}--\r\n").into_bytes();
+    form.truncate(form.len());
+    let res = bob
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/contacts/import")
+                .header(header::COOKIE, &bob.cookie)
+                .header("x-csrf-token", &bob.csrf)
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_body(res).await["imported"], 1);
+    let res = bob.req("GET", "/api/contacts/export", None).await;
+    let text =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        text.contains(&format!("EMAIL;TYPE=INTERNET:vee{tag}@example.test")),
+        "{text}"
+    );
+    let c = bob.get("/api/contacts").await;
+    let vid = c
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["email"] == format!("vee{tag}@example.test"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    bob.req("DELETE", &format!("/api/contacts/{vid}"), None)
+        .await;
+}

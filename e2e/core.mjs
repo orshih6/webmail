@@ -57,7 +57,7 @@ await alice.waitForURL('**/mail/compose');
 await alice.fill('label:has-text("To") input', 'Bob <bob@example.test>');
 await alice.fill('label:has-text("Subject") input', subject);
 await alice.fill('textarea', 'Hi Bob,\n\nAre you free for lunch on Friday?\n\nAlice');
-await alice.setInputFiles('input[type=file]', { name: 'menu.txt', mimeType: 'text/plain', buffer: Buffer.from('soup, salad') });
+await alice.setInputFiles('label.attach input[type=file]', { name: 'menu.txt', mimeType: 'text/plain', buffer: Buffer.from('soup, salad') });
 await alice.waitForSelector('.files li:has-text("menu.txt")');
 await alice.screenshot({ path: shots + '03-compose.png' });
 await alice.keyboard.press('Control+Enter');

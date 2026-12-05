@@ -5,6 +5,7 @@ mod filters;
 mod mail;
 mod schedule;
 mod settings;
+mod tools;
 
 use std::time::Duration;
 
@@ -66,6 +67,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/messages/snooze", post(schedule::snooze))
         .route("/messages/unsnooze", post(schedule::unsnooze))
         .route("/messages/receipt", post(mail::receipt))
+        .route("/messages/redirect", post(tools::redirect))
+        .route("/messages/unsubscribe", post(tools::unsubscribe))
+        .route("/messages/label", post(tools::label))
+        .route("/folders/subscribe", post(tools::subscribe))
+        .route("/password", post(tools::change_password))
         .route("/messages/invite", post(mail::invite_reply))
         .route("/scheduled/{id}/cancel", post(schedule::cancel))
         .route("/login", post(auth::login))
@@ -85,6 +91,13 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/scheduled/{id}/send", post(schedule::send_now))
         .route("/message/attachments.zip", get(mail::zip))
         .route("/message/invite.ics", get(mail::invite_ics))
+        .route("/messages/export", get(tools::export_messages))
+        .route(
+            "/messages/import",
+            post(tools::import_messages).layer(DefaultBodyLimit::max(50 * 1024 * 1024 + 64 * 1024)),
+        )
+        .route("/contacts/export", get(tools::contacts_export))
+        .route("/contacts/import", post(tools::contacts_import))
         .route("/drafts", post(compose::save_draft))
         .route_layer(middleware::from_fn_with_state(slow, deadline));
 
@@ -99,6 +112,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
             "/uploads/{id}",
             delete(compose::remove_upload).get(compose::get_upload),
         )
+        // A folder export streams for as long as it takes.
+        .route("/folders/export", get(tools::export_folder))
         // Long-lived by design; reconnects on its own.
         .route("/events", get(events::events))
         .route("/prefs", get(settings::get_prefs).post(settings::set_prefs))
@@ -143,6 +158,7 @@ async fn public_config(
         source_url: st.config.source_url.clone(),
         filters: st.sieve.is_some(),
         scheduling: st.config.schedule_key.is_some(),
+        password_change: st.config.password_api_url.is_some(),
     })
 }
 

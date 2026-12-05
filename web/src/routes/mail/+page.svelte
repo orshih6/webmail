@@ -16,8 +16,10 @@ import Conversation from '$lib/components/Conversation.svelte';
 import Icon from '$lib/components/Icon.svelte';
 import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import MessageView, { prefetchMessage } from '$lib/components/MessageView.svelte';
+import RecipientInput from '$lib/components/RecipientInput.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import { display, shortDate } from '$lib/format';
+import { allLabels, labelsOf } from '$lib/labels';
 import { laterOptions, when } from '$lib/later';
 import { app, brand, fail, pageTitle, specialPath, toast, undoToast } from '$lib/state.svelte';
 
@@ -393,7 +395,103 @@ function onloaded(d: MessageDetail) {
 	}
 }
 
-function respond(mode: 'reply' | 'all' | 'forward') {
+// ---- Labels -------------------------------------------------------------------------------
+async function setLabel(n: number, on: boolean, uids = targets()) {
+	if (!uids.length) return;
+	const bit = 1 << (n - 1);
+	const before = new Map(
+		(list?.messages ?? []).filter((m) => uids.includes(m.uid)).map((m) => [m.uid, m.flags.labels])
+	);
+	patch(uids, (m) => (m.flags.labels = on ? m.flags.labels | bit : m.flags.labels & ~bit));
+	try {
+		await api('POST', '/messages/label', { folder, uids, label: n, value: on });
+		cache.clear();
+	} catch (e) {
+		patch(uids, (m) => (m.flags.labels = before.get(m.uid) ?? m.flags.labels));
+		fail(e);
+	}
+}
+
+const labelItems = $derived.by<MenuItem[]>(() => {
+	const uids = targets();
+	const rows = (list?.messages ?? []).filter((m) => uids.includes(m.uid));
+	return [
+		{ heading: 'Label' },
+		...allLabels().map((l) => {
+			const on = rows.length > 0 && rows.every((m) => m.flags.labels & (1 << (l.n - 1)));
+			return { label: l.name, checked: on, run: () => setLabel(l.n, !on, uids) };
+		}),
+		'separator' as const,
+		{ label: 'Rename labels…', run: () => goto('/mail/settings?tab=general#labels') }
+	];
+});
+
+// ---- Redirect ------------------------------------------------------------------------------
+let redirecting = $state<string | null>(null);
+async function redirect(e: SubmitEvent) {
+	e.preventDefault();
+	if (!openUid || !redirecting?.trim()) return;
+	try {
+		await api('POST', '/messages/redirect', { folder, uid: openUid, to: redirecting });
+		toast(`Redirected to ${redirecting.replace(/,\s*$/, '')}`);
+		redirecting = null;
+	} catch (err) {
+		fail(err);
+	}
+}
+
+/** A filter for mail like the open message: its sender to start with. */
+function filterLike() {
+	const from = openRow?.from;
+	if (!from) return;
+	goto(
+		`/mail/settings?${qs({ tab: 'filters', new: 'from', email: from.email, name: display(from) })}`
+	);
+}
+
+const forwardItems: MenuItem[] = [
+	{ label: 'Forward (f)', run: () => respond('forward') },
+	{ label: 'Forward as attachment', run: () => respond('attach') },
+	{ label: 'Redirect…', run: () => (redirecting = '') }
+];
+
+// ---- Search options -----------------------------------------------------------------------
+let advanced = $state(false);
+let adv = $state({
+	from: '',
+	to: '',
+	subject: '',
+	words: '',
+	after: '',
+	before: '',
+	attachment: false,
+	larger: '',
+	label: ''
+});
+function quoted(v: string) {
+	return /\s/.test(v) ? `"${v.replace(/"/g, '')}"` : v;
+}
+function advancedSearch(e: SubmitEvent) {
+	e.preventDefault();
+	const a = adv;
+	const parts = [
+		a.from && `from:${quoted(a.from.trim())}`,
+		a.to && `to:${quoted(a.to.trim())}`,
+		a.subject && `subject:${quoted(a.subject.trim())}`,
+		a.words.trim(),
+		a.after && `after:${a.after}`,
+		a.before && `before:${a.before}`,
+		a.attachment && 'has:attachment',
+		a.larger && `larger:${a.larger.trim()}M`,
+		a.label && `label:${quoted(a.label)}`
+	].filter(Boolean);
+	advanced = false;
+	nav({ q: parts.join(' ') || null, p: null, m: null });
+}
+
+const exportUrl = $derived(`/api/messages/export?${qs({ folder, uids: [...selected].join(',') })}`);
+
+function respond(mode: 'reply' | 'all' | 'forward' | 'attach') {
 	if (openUid) goto(`/mail/compose?${qs({ mode, f: folder, m: openUid })}`);
 }
 
@@ -574,6 +672,8 @@ function onkey(e: KeyboardEvent) {
 				{/if}
 				<button class="icon-btn danger" title="Delete (#)" onclick={() => remove('delete')}><Icon name="trash" /></button>
 				<span class="grow"></span>
+				<span class="label-menu"><Menu label="Label" items={labelItems}>{#snippet trigger()}<Icon name="tag" />{/snippet}</Menu></span>
+				<a class="icon-btn" href={exportUrl} download title="Download selected" aria-label="Download selected"><Icon name="download" /></a>
 				<button class="icon-btn" title="Clear selection" onclick={() => selected.clear()}><Icon name="x" /></button>
 			</div>
 		{:else}
@@ -589,6 +689,15 @@ function onkey(e: KeyboardEvent) {
 						placeholder="Search {current?.name ?? 'mail'}"
 						aria-label="Search"
 					/>
+					<button
+						type="button"
+						class="adv-btn"
+						class:on={advanced}
+						title="Search options"
+						aria-label="Search options"
+						aria-expanded={advanced}
+						onclick={() => (advanced = !advanced)}><Icon name="sliders" size={16} /></button
+					>
 				</form>
 				<span class="sort" class:on={sorted}>
 					<Menu label="Sort messages" items={sortItems}>
@@ -606,6 +715,35 @@ function onkey(e: KeyboardEvent) {
 					<Icon name="refresh" />
 				</button>
 			</div>
+		{/if}
+
+		{#if advanced}
+			<form class="advanced" onsubmit={advancedSearch} aria-label="Search options">
+				<label><span>From</span><input bind:value={adv.from} placeholder="name or address" /></label>
+				<label><span>To</span><input bind:value={adv.to} /></label>
+				<label><span>Subject</span><input bind:value={adv.subject} /></label>
+				<label><span>Has the words</span><input bind:value={adv.words} /></label>
+				<div class="two">
+					<label><span>After</span><input type="date" bind:value={adv.after} /></label>
+					<label><span>Before</span><input type="date" bind:value={adv.before} /></label>
+				</div>
+				<div class="two">
+					<label><span>Larger than (MB)</span><input type="number" min="0" step="0.5" bind:value={adv.larger} /></label>
+					<label
+						><span>Label</span>
+						<select bind:value={adv.label}>
+							<option value="">Any</option>
+							{#each allLabels() as l (l.n)}<option value={l.name}>{l.name}</option>{/each}
+						</select></label
+					>
+				</div>
+				<label class="adv-check"><input type="checkbox" bind:checked={adv.attachment} /> Has attachment</label>
+				<p class="tip">Tip: these work in the search box too — from:, to:, subject:, has:attachment, is:unread, after:2026-01-31, larger:5M, label:Work</p>
+				<div class="adv-actions">
+					<button class="btn primary" type="submit">Search</button>
+					<button class="btn" type="button" onclick={() => (advanced = false)}>Cancel</button>
+				</div>
+			</form>
 		{/if}
 
 		<div class="filters" role="group" aria-label="Show">
@@ -684,7 +822,13 @@ function onkey(e: KeyboardEvent) {
 						<span class="who">
 							{#if showRecipient}To: {m.to.map(display).join(', ') || '—'}{:else}{display(m.from) || '—'}{/if}
 						</span>
-						<span class="subject">{m.subject || '(no subject)'}</span>
+						<span class="subject"
+							>{#if m.priority <= 2}<span class="prio" title="High priority">!</span>{/if}{#each labelsOf(m.flags.labels) as l (l.n)}<span
+									class="dot"
+									style:background={l.color}
+									title={l.name}
+								></span>{/each}{m.subject || '(no subject)'}</span
+						>
 						<span class="date">{shortDate(m.date)}</span>
 					</button>
 					<input
@@ -757,7 +901,7 @@ function onkey(e: KeyboardEvent) {
 					><Icon name="reply" size={16} /> <span>Reply</span></button
 				>
 				<button class="icon-btn" title="Reply all (a)" onclick={() => respond('all')}><Icon name="replyAll" /></button>
-				<button class="icon-btn" title="Forward (f)" onclick={() => respond('forward')}><Icon name="forward" /></button>
+				<span class="fwd"><Menu label="Forward" items={forwardItems} align="left">{#snippet trigger()}<Icon name="forward" />{/snippet}</Menu></span>
 				<span class="grow"></span>
 				{#if openRow}
 					<button
@@ -797,13 +941,17 @@ function onkey(e: KeyboardEvent) {
 				{:else if specialPath('junk')}
 					<button class="icon-btn" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
 				{/if}
+				<span class="label-menu"><Menu label="Label" items={labelItems}>{#snippet trigger()}<Icon name="tag" />{/snippet}</Menu></span>
 				<button class="icon-btn danger" title="Delete (#)" onclick={() => remove('delete')}><Icon name="trash" /></button>
 				<Menu
 					label="More actions"
 					items={[
 						{ label: 'Print', run: () => window.open(messageUrl('print'), '_blank', 'noopener') },
 						{ label: 'View source', run: () => window.open(messageUrl('raw'), '_blank', 'noopener') },
-						{ label: 'Download (.eml)', run: () => (location.href = messageUrl('raw', { download: 1 })) }
+						{ label: 'Download (.eml)', run: () => (location.href = messageUrl('raw', { download: 1 })) },
+						'separator',
+						{ label: 'Redirect…', run: () => (redirecting = '') },
+						...(brand.filters ? [{ label: 'Filter messages like this…', run: filterLike }] : [])
 					]}
 				>
 					{#snippet trigger()}<Icon name="more" />{/snippet}
@@ -819,6 +967,24 @@ function onkey(e: KeyboardEvent) {
 					<button class="btn primary" type="submit">Snooze</button>
 					<button class="btn" type="button" onclick={() => (snoozePick = null)}>Cancel</button>
 				</form>
+			{/if}
+			{#if redirecting !== null}
+				<form class="pick redirect" onsubmit={redirect}>
+					<span class="lbl">Redirect to</span>
+					<div class="rcpt"><RecipientInput bind:value={redirecting} label="Redirect to" /></div>
+					<button class="btn primary" type="submit">Redirect</button>
+					<button class="btn" type="button" onclick={() => (redirecting = null)}>Cancel</button>
+					<p class="tip">Sent on unchanged, as if it came to them directly; replies go to the original sender.</p>
+				</form>
+			{/if}
+			{#if openRow && openRow.flags.labels}
+				<div class="label-chips">
+					{#each labelsOf(openRow.flags.labels) as l (l.n)}
+						<a class="chip" style:--c={l.color} href="/mail?{qs({ f: folder, q: `label:${quoted(l.name)}`, scope: 'all' })}"
+							><span class="dot" style:background={l.color}></span>{l.name}</a
+						>
+					{/each}
+				</div>
 			{/if}
 			{#if inSnoozed && snoozedUntil[openUid]}
 				<div class="snoozed-note">
@@ -917,6 +1083,127 @@ function onkey(e: KeyboardEvent) {
 	.icon-btn.on,
 	.sort.on :global(.trigger) {
 		color: var(--accent);
+	}
+	.dot {
+		display: inline-block;
+		width: 8px;
+		height: 8px;
+		margin-right: 5px;
+		border-radius: 50%;
+		vertical-align: 1px;
+	}
+	.prio {
+		margin-right: 5px;
+		color: var(--danger);
+		font-weight: 800;
+	}
+	.label-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		padding: 10px 24px 0;
+	}
+	.chip {
+		display: inline-flex;
+		align-items: center;
+		height: 24px;
+		padding: 0 10px;
+		border: 1px solid var(--border);
+		border-radius: 12px;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--text-soft);
+		text-decoration: none;
+	}
+	.chip:hover {
+		border-color: var(--c);
+	}
+	.adv-btn {
+		display: grid;
+		place-items: center;
+		width: 26px;
+		height: 26px;
+		border: 0;
+		border-radius: 6px;
+		background: none;
+		color: var(--text-faint);
+	}
+	.adv-btn:hover,
+	.adv-btn.on {
+		color: var(--accent);
+		background: var(--bg-hover);
+	}
+	.advanced {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 12px 16px;
+		border-bottom: 1px solid var(--border);
+		background: var(--bg-soft);
+		font-size: 13px;
+	}
+	.advanced label {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		color: var(--text-soft);
+	}
+	.advanced label > span {
+		flex: none;
+		width: 96px;
+	}
+	.advanced input:not([type='checkbox']),
+	.advanced select {
+		flex: 1;
+		min-width: 0;
+		height: 30px;
+		padding: 0 8px;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--bg);
+		color: var(--text);
+	}
+	.advanced .two {
+		display: flex;
+		gap: 10px;
+	}
+	.advanced .two label {
+		flex: 1;
+		min-width: 0;
+	}
+	.advanced .two label > span {
+		width: auto;
+	}
+	.advanced .adv-check {
+		gap: 6px;
+	}
+	.tip {
+		margin: 0;
+		font-size: 12px;
+		color: var(--text-faint);
+	}
+	.adv-actions {
+		display: flex;
+		gap: 8px;
+	}
+	.redirect .lbl {
+		align-self: center;
+		font-size: 13px;
+		color: var(--text-soft);
+	}
+	.redirect .rcpt {
+		flex: 1;
+		min-width: 180px;
+		padding: 0 8px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg);
+	}
+	.redirect .rcpt :global(input) {
+		height: 34px;
+	}
+	.redirect .tip {
+		width: 100%;
 	}
 	.until {
 		display: inline-flex;

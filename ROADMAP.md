@@ -9,7 +9,8 @@ issue first for anything large.
 - **Translations.** The UI is English-only. Extract strings and add a locale switch
   (browser default, overridable in Settings).
 - Show calendar invitations (`text/calendar`) readably.
-- Message priority, forward as attachment, redirect.
+- Several accounts in one webmail; sign-in with Google / Microsoft (OAuth2); PGP.
+- Push notifications on phones with the app closed.
 - Folder subscriptions; vCard import/export.
 
 ## Later
@@ -37,3 +38,6 @@ issue first for anything large.
   desktop notifications and sound, contact groups.
 - Saved replies, read receipts (ask and answer), calendar invitations (show, answer,
   add to calendar), folded quotes, download all attachments, send later, snooze.
+- Undo send, unsubscribe, filter from a message, forward as attachment, redirect, priority,
+  PDF preview, search operators and form, labels, folder visibility, import / export
+  (mail and vCard), change password, auto sign-out.

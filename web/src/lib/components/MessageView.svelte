@@ -41,6 +41,7 @@ import { app, fail, toast } from '$lib/state.svelte';
 import type { Prefs } from '$lib/api/types/Prefs';
 import type { Invite } from '$lib/api/types/Invite';
 import type { InviteReply } from '$lib/api/types/InviteReply';
+import type { UnsubscribeResult } from '$lib/api/types/UnsubscribeResult';
 import Icon from './Icon.svelte';
 import Skeleton from './Skeleton.svelte';
 
@@ -267,6 +268,31 @@ const segments = $derived.by<Segment[]>(() => {
 	return out;
 });
 
+// ---- Unsubscribe ---------------------------------------------------------------------------
+let unsubscribing = $state(false);
+
+async function unsubscribe() {
+	if (!detail?.unsubscribe) return;
+	const who = display(detail.from) || 'this list';
+	if (!confirm(`Unsubscribe from ${who}?`)) return;
+	unsubscribing = true;
+	try {
+		const r = await api<UnsubscribeResult>('POST', '/messages/unsubscribe', { folder, uid });
+		if (r.outcome === 'done') {
+			detail.flags.unsubscribed = true;
+			toast(`Unsubscribed from ${who}`);
+		} else if (r.url) {
+			// No way to do it for you: the list's own page finishes it.
+			window.open(r.url, '_blank', 'noopener,noreferrer');
+			toast('Finish unsubscribing on the page that opened');
+		}
+	} catch (e) {
+		fail(e);
+	} finally {
+		unsubscribing = false;
+	}
+}
+
 const zipUrl = $derived(`/api/message/attachments.zip?${qs({ folder, uid })}`);
 const icsUrl = $derived(`/api/message/invite.ics?${qs({ folder, uid })}`);
 
@@ -282,7 +308,10 @@ const imageAttachments = $derived(
 {#if detail && detail.uid === uid}
 	<article aria-busy={loading}>
 		<header>
-			<h2>{detail.subject || '(no subject)'}</h2>
+			<h2>
+				{#if detail.priority <= 2}<span class="prio high" title="High priority">!</span>{/if}{detail.subject || '(no subject)'}
+				{#if detail.priority >= 4}<span class="prio low">Low priority</span>{/if}
+			</h2>
 			<div class="meta">
 				<div class="avatar" aria-hidden="true">
 					{(display(detail.from) || '?').trim().charAt(0).toUpperCase()}
@@ -291,6 +320,11 @@ const imageAttachments = $derived(
 					<div>
 						<strong>{display(detail.from)}</strong>
 						{#if detail.from?.name}<span class="addr">&lt;{detail.from.email}&gt;</span>{/if}
+						{#if detail.unsubscribe && !detail.flags.unsubscribed}
+							<button class="unsub" disabled={unsubscribing} onclick={unsubscribe}>Unsubscribe</button>
+						{:else if detail.flags.unsubscribed}
+							<span class="unsub done">Unsubscribed</span>
+						{/if}
 						{#if detail.from && !added}
 							<button class="add-contact" title="Add to contacts" aria-label="Add sender to contacts" onclick={addSender}
 								><Icon name="userPlus" size={14} /></button
@@ -378,6 +412,9 @@ const imageAttachments = $derived(
 							<span class="fsize">{size(a.size)}</span>
 							<Icon name="download" size={15} />
 						</a>
+						{#if a.content_type === 'application/pdf'}
+							<a class="open" href={attachmentUrl(a.index, true)} target="_blank" rel="noopener" title="Open {a.filename}">Open</a>
+						{/if}
 					</li>
 				{/each}
 				{#if detail.attachments.length > 1}
@@ -530,6 +567,51 @@ const imageAttachments = $derived(
 		padding: 0;
 		color: var(--accent);
 		font-weight: 600;
+	}
+	.unsub {
+		margin-left: 6px;
+		padding: 0 8px;
+		height: 22px;
+		border: 1px solid var(--border);
+		border-radius: 11px;
+		background: var(--bg);
+		color: var(--text-soft);
+		font-size: 12px;
+		vertical-align: 1px;
+	}
+	button.unsub:hover {
+		color: var(--text);
+		border-color: var(--text-faint);
+	}
+	.unsub.done {
+		border-style: dashed;
+		display: inline-flex;
+		align-items: center;
+	}
+	.prio.high {
+		display: inline-grid;
+		place-items: center;
+		width: 22px;
+		height: 22px;
+		margin-right: 8px;
+		border-radius: 50%;
+		background: var(--danger);
+		color: #fff;
+		font-size: 14px;
+		vertical-align: 3px;
+	}
+	.prio.low {
+		margin-left: 8px;
+		font-size: 12px;
+		font-weight: 500;
+		color: var(--text-faint);
+		vertical-align: 3px;
+	}
+	.attachments .open {
+		margin-left: -4px;
+		padding: 0 10px;
+		font-weight: 600;
+		color: var(--accent);
 	}
 	.notice.receipt {
 		background: var(--accent-soft);

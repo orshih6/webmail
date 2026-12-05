@@ -9,4 +9,12 @@ mdn_sent: boolean,
 /**
  * How the user answered the calendar invitation in this message, if they did.
  */
-invite_reply: InviteReply | null, };
+invite_reply: InviteReply | null, 
+/**
+ * Labels as bits: bit n-1 set = label n ($label1…$label5, as Thunderbird uses them).
+ */
+labels: number, 
+/**
+ * The user unsubscribed from this message's list here (`$Unsubscribed`).
+ */
+unsubscribed: boolean, };

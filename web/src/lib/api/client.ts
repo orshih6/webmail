@@ -73,7 +73,8 @@ export async function api<T = void>(
 			if (await reauthenticate()) return api<T>(method, path, body, true, signal);
 		}
 		app.email = '';
-		await goto('/login');
+		// Already there (e.g. signed out for inactivity): keep that page and its note.
+		if (!location.pathname.startsWith('/login')) await goto('/login');
 		throw new ApiError(401, 'Your session ended. Please sign in again.', false, path);
 	}
 	if (!res.ok) {

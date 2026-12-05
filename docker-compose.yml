@@ -29,6 +29,8 @@ services:
       SIEVE_PORT: ${SIEVE_PORT:-4190}
       SIEVE_TLS_NAME: ${SIEVE_TLS_NAME:-}
       SCHEDULE_KEY: ${SCHEDULE_KEY:-}
+      PASSWORD_API_URL: ${PASSWORD_API_URL:-}
+      PASSWORD_API_KEY: ${PASSWORD_API_KEY:-}
       APP_NAME: ${APP_NAME:-Webmail}
       SOURCE_URL: ${SOURCE_URL:-https://github.com/orshih6/webmail}
       MAIL_TIMEOUT_SECS: ${MAIL_TIMEOUT_SECS:-30}

@@ -170,6 +170,8 @@ mod tests {
             attachments: vec![],
             receipt_to: None,
             invite: None,
+            priority: 3,
+            unsubscribe: None,
         })
     }
 

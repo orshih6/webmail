@@ -33,6 +33,8 @@ pub struct Folder {
     pub delimiter: Option<String>,
     pub special: Option<Special>,
     pub selectable: bool,
+    /// Shown in the folder list (IMAP subscription). Inbox and special folders always are.
+    pub subscribed: bool,
     pub total: u32,
     pub unread: u32,
 }
@@ -51,6 +53,12 @@ pub struct Flags {
     /// How the user answered the calendar invitation in this message, if they did.
     #[serde(default)]
     pub invite_reply: Option<InviteReply>,
+    /// Labels as bits: bit n-1 set = label n ($label1…$label5, as Thunderbird uses them).
+    #[serde(default)]
+    pub labels: u8,
+    /// The user unsubscribed from this message's list here (`$Unsubscribed`).
+    #[serde(default)]
+    pub unsubscribed: bool,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +119,8 @@ pub struct MessageSummary {
     /// How many ancestors the message names (References, else In-Reply-To): a reply is
     /// always deeper than what it answers, which orders a thread when dates tie.
     pub depth: u32,
+    /// 1 (highest) … 5 (lowest); 3 is normal (X-Priority, or Importance / Priority).
+    pub priority: u8,
 }
 
 #[derive(Serialize, TS, Debug)]
@@ -159,6 +169,20 @@ pub struct MessageDetail {
     /// Where the sender wants a read receipt sent (Disposition-Notification-To), if anywhere.
     pub receipt_to: Option<String>,
     pub invite: Option<Invite>,
+    /// 1 (highest) … 5 (lowest); 3 is normal.
+    pub priority: u8,
+    /// How to leave the mailing list this came from (List-Unsubscribe), if it says.
+    pub unsubscribe: Option<Unsubscribe>,
+}
+
+/// RFC 2369 / RFC 8058 unsubscribe methods a list message offers.
+#[derive(Serialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct Unsubscribe {
+    /// The https URL accepts a one-click POST (List-Unsubscribe-Post): we can do it for you.
+    pub one_click: bool,
+    pub url: Option<String>,
+    pub mailto: Option<String>,
 }
 
 /// Mailbox storage from the server's QUOTA extension (RFC 2087/9208), in bytes.
@@ -283,6 +307,12 @@ pub struct ComposeRequest {
     /// Send later: RFC 3339. Absent sends now.
     #[serde(default)]
     pub send_at: Option<String>,
+    /// 1 high, 3 normal (no header), 5 low.
+    #[serde(default)]
+    pub priority: Option<u8>,
+    /// Messages attached whole, as .eml (forward as attachment).
+    #[serde(default)]
+    pub attach_messages: Vec<MessageRef>,
 }
 
 #[derive(Serialize, TS, Debug)]
@@ -354,7 +384,15 @@ pub struct Prefs {
     pub notify_desktop: bool,
     /// Play a short sound when new mail arrives in Inbox.
     pub notify_sound: bool,
+    /// Seconds a sent message waits so it can be undone (0 sends at once).
+    pub undo_send_seconds: u32,
+    /// Names of labels 1…5.
+    pub labels: Vec<String>,
+    /// Sign out after this many minutes without activity (0: only after 12 idle hours).
+    pub auto_logout_minutes: u32,
 }
+
+pub const DEFAULT_LABELS: [&str; 5] = ["Important", "Work", "Personal", "To do", "Later"];
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -368,6 +406,9 @@ impl Default for Prefs {
             sort_desc: true,
             notify_desktop: false,
             notify_sound: false,
+            undo_send_seconds: 5,
+            labels: DEFAULT_LABELS.iter().map(|s| (*s).to_owned()).collect(),
+            auto_logout_minutes: 0,
         }
     }
 }
@@ -595,6 +636,57 @@ pub struct PublicConfig {
     pub filters: bool,
     /// Send later and snooze are available (SCHEDULE_KEY is set).
     pub scheduling: bool,
+    /// Users can change their password here (PASSWORD_API_URL is set).
+    pub password_change: bool,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct RedirectRequest {
+    pub folder: String,
+    pub uid: u32,
+    /// Comma-separated addresses.
+    pub to: String,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct LabelRequest {
+    pub folder: String,
+    pub uids: Vec<u32>,
+    /// 1…5.
+    pub label: u8,
+    pub value: bool,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct SubscribeRequest {
+    pub folder: String,
+    pub subscribed: bool,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct PasswordRequest {
+    pub current: String,
+    pub new: String,
+}
+
+#[derive(Serialize, TS, Debug)]
+#[ts(export)]
+pub struct ImportResult {
+    pub imported: u32,
+    /// Entries that weren't messages / contacts.
+    pub skipped: u32,
+}
+
+#[derive(Serialize, TS, Debug)]
+#[ts(export)]
+pub struct UnsubscribeResult {
+    /// "done" (one-click or mail sent for you) or "open" (finish on the list's web page).
+    pub outcome: String,
+    pub url: Option<String>,
 }
 
 /// A saved reply ("canned response") to insert while writing.

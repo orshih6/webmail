@@ -116,6 +116,32 @@ async fn gather_files(
             });
         }
     }
+    // Forward as attachment: each message whole, as message/rfc822.
+    for r in req.attach_messages.iter().take(20) {
+        ops::select(c.s(), &r.folder).await?;
+        let (raw, _) = ops::raw(c.s(), r.uid, true).await?;
+        let subject = mail_parser::MessageParser::new()
+            .parse_headers(&raw)
+            .and_then(|m| m.subject().map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "message".into());
+        let name: String = subject
+            .chars()
+            .map(|c| {
+                if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .take(80)
+            .collect();
+        files.push(FileData {
+            filename: format!("{}.eml", name.trim()),
+            content_type: "message/rfc822".into(),
+            data: raw,
+        });
+    }
     if !req.uploads.is_empty() {
         let rows: Vec<(String, String, String, Vec<u8>)> = sqlx::query_as(
             "SELECT id, filename, content_type, data FROM uploads WHERE session_hash = $1 AND id = ANY($2)",

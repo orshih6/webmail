@@ -152,6 +152,19 @@ pub fn build(
         if req.receipt {
             b = b.header(DispositionNotificationTo(from.to_string()));
         }
+        match req.priority {
+            Some(1 | 2) => {
+                b = b
+                    .header(XPriority("1 (Highest)".into()))
+                    .header(Importance("high".into()));
+            }
+            Some(4 | 5) => {
+                b = b
+                    .header(XPriority("5 (Lowest)".into()))
+                    .header(Importance("low".into()));
+            }
+            _ => {}
+        }
         if let Some(r) = &reply_to {
             b = b.reply_to(r.clone());
         }
@@ -243,21 +256,38 @@ pub fn build(
     })
 }
 
-/// `Disposition-Notification-To` (RFC 8098): asks the recipient for a read receipt.
-#[derive(Clone)]
-struct DispositionNotificationTo(String);
+/// A plain text header lettre has no type for.
+macro_rules! text_header {
+    ($ty:ident, $name:literal, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone)]
+        struct $ty(String);
 
-impl lettre::message::header::Header for DispositionNotificationTo {
-    fn name() -> lettre::message::header::HeaderName {
-        lettre::message::header::HeaderName::new_from_ascii_str("Disposition-Notification-To")
-    }
-    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Self(s.to_owned()))
-    }
-    fn display(&self) -> lettre::message::header::HeaderValue {
-        lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
-    }
+        impl lettre::message::header::Header for $ty {
+            fn name() -> lettre::message::header::HeaderName {
+                lettre::message::header::HeaderName::new_from_ascii_str($name)
+            }
+            fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(Self(s.to_owned()))
+            }
+            fn display(&self) -> lettre::message::header::HeaderValue {
+                lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
+            }
+        }
+    };
 }
+
+text_header!(
+    DispositionNotificationTo,
+    "Disposition-Notification-To",
+    "Asks the recipient for a read receipt (RFC 8098)."
+);
+text_header!(XPriority, "X-Priority", "1 highest … 5 lowest.");
+text_header!(
+    Importance,
+    "Importance",
+    "high / low (RFC 2156), read by Outlook."
+);
 
 fn transport(
     cfg: &Config,
@@ -341,6 +371,8 @@ mod tests_support {
             inline_uploads: vec![],
             receipt: false,
             send_at: None,
+            priority: None,
+            attach_messages: vec![],
         }
     }
 }

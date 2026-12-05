@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start the dev mail server + Postgres and create two test mailboxes:
 #   alice@example.test / alicepass      bob@example.test / bobpass
+#   dave@example.test / davepass (password-change and sign-out tests only)
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p tls mail-config
@@ -11,7 +12,7 @@ if [[ ! -f tls/cert.pem ]]; then
 fi
 # docker-mailserver only starts Dovecot if accounts exist at boot, so write them up front.
 if [[ ! -s mail-config/postfix-accounts.cf ]]; then
-  for acct in alice:alicepass bob:bobpass; do
+  for acct in alice:alicepass bob:bobpass dave:davepass; do
     user=${acct%%:*} pass=${acct#*:}
     hash=$(docker run --rm --entrypoint doveadm ghcr.io/docker-mailserver/docker-mailserver:15 \
       pw -s SHA512-CRYPT -p "$pass")

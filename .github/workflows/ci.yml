@@ -50,7 +50,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --tests --bins
       - name: API integration tests
-        run: source dev/dev.env && WEBMAIL_IT=1 cargo test --test integration
+        run: source dev/dev.env && WEBMAIL_IT=1 cargo test --test integration && WEBMAIL_IT=1 cargo test --test account
       - name: Start the server
         run: |
           source dev/dev.env
