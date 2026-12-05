@@ -378,6 +378,7 @@ pub async fn message(
         c.release();
         let mut d = (*hit).clone();
         d.flags = flags;
+        with_sender(&st, &auth, &mut d).await?;
         return Ok(Json(d));
     }
 
@@ -402,7 +403,21 @@ pub async fn message(
     if let Some(k) = key(allow) {
         st.messages.put(k, std::sync::Arc::new(detail.clone()));
     }
+    let mut detail = detail;
+    with_sender(&st, &auth, &mut detail).await?;
     Ok(Json(detail))
+}
+
+/// Whether the sender is a saved contact, and their photo: looked up on every request
+/// (not cached with the content, since contacts change).
+async fn with_sender(st: &AppState, auth: &Auth, d: &mut MessageDetail) -> AppResult<()> {
+    let found = match &d.from {
+        Some(a) => settings::saved_contact(&st.db, &auth.email, &a.email).await?,
+        None => None,
+    };
+    d.sender_is_contact = found.is_some();
+    d.sender_photo = found.and_then(|(id, photo)| photo.then_some(id));
+    Ok(())
 }
 
 #[derive(Deserialize)]

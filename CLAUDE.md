@@ -68,15 +68,22 @@ result — CI fails if it is stale. Never edit those files by hand.
   Roundcube output). Anything the editor can't represent becomes a `raw` filter and is
   written back as it was: saving must never drop a rule another program wrote. Flag
   actions are written before `fileinto`/`redirect` (they take the flags set before them).
-- **Read receipts** (`$MDNSent`) are only sent when the user clicks, to the single address
-  in Disposition-Notification-To, from the null sender (`MAIL FROM:<>`); declining sets
-  the same flag, so nobody is asked twice.
+- **Read receipts** (`$MDNSent`) are sent when the user clicks, or automatically only when
+  they chose that in Settings (always / to their contacts) and only once the message is on
+  screen (never on prefetch); to the single address in Disposition-Notification-To, from
+  the null sender (`MAIL FROM:<>`); declining sets the same flag, so nobody is asked twice.
 - **Quoted text folds with `<details>`** added after sanitizing (`sanitize::collapse_quotes`):
   it needs no script, so the message frame keeps its sandbox.
 - **Block and mute are Sieve filters** ("Blocked senders": `address :is "from"` → Junk;
   "Muted conversations": References/In-Reply-To contains the root id → Archive), so they act
   on arrival with the app closed and show up in Roundcube too. Keep those names: the UI
   finds them by name.
+- **Outgoing HTML keeps only allowlisted CSS** (`compose::safe_style`: colour, font, size,
+  alignment, margins, borders…); no `url()`, expressions or positioning ever leave in a
+  message or signature.
+- **Contact photos** are stored only after their first bytes prove PNG/JPEG/GIF/WebP
+  (≤ 256 KB), are served under the sandbox CSP with `nosniff`, and an imported vCard's
+  photo is taken only from inline data — a photo URL is never fetched.
 - **Contact groups** hold only the owner's saved contacts; membership changes check both
   the group and each contact against `owner`.
 - **Message HTML is hostile.** It is sanitized server-side (ammonia) *and* rendered only

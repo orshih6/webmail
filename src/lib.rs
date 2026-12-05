@@ -13,6 +13,7 @@ pub mod session;
 pub mod settings;
 pub mod sieve;
 pub mod types;
+pub mod vcard;
 
 use std::{sync::Arc, time::Duration};
 

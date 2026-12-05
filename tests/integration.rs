@@ -1968,13 +1968,13 @@ async fn tools_and_account() {
     let text =
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(
-        text.contains(&format!("EMAIL;TYPE=INTERNET:vee{tag}@example.test")),
+        text.contains(&format!("EMAIL;TYPE=INTERNET,PREF:vee{tag}@example.test")),
         "{text}"
     );
     // Phone, organization, job title and notes come in and go back out.
     for want in [
-        "TEL:+976 8800 1122",
-        "ORG:Acme\\, Sales",
+        "TEL;TYPE=CELL:+976 8800 1122",
+        "ORG:Acme;Sales",
         "TITLE:Buyer",
         "NOTE:line one\\nline two",
     ] {
@@ -1988,15 +1988,21 @@ async fn tools_and_account() {
         .find(|x| x["email"] == format!("vee{tag}@example.test"))
         .unwrap()
         .clone();
-    assert_eq!(vee["phone"], "+976 8800 1122");
-    assert_eq!(vee["organization"], "Acme, Sales");
+    assert_eq!(
+        vee["phones"],
+        json!([{"kind": "mobile", "number": "+976 8800 1122"}])
+    );
+    assert_eq!(
+        (vee["organization"].as_str(), vee["department"].as_str()),
+        (Some("Acme"), Some("Sales"))
+    );
     assert_eq!(vee["notes"], "line one\nline two");
     let vid = vee["id"].as_i64().unwrap();
     // Editing sets every field; a blank import later keeps them.
     bob.post(
         "/api/contacts",
         json!({"id": vid, "name": format!("Vee {tag}"), "email": format!("vee{tag}@example.test"),
-               "phone": "123", "organization": "Org", "title": "", "notes": "n"}),
+               "phones": [{"kind": "home", "number": "123"}], "organization": "Org", "title": "", "notes": "n"}),
     )
     .await;
     let c = bob.get("/api/contacts").await;
@@ -2008,7 +2014,7 @@ async fn tools_and_account() {
         .unwrap()
         .clone();
     assert_eq!(
-        (vee["phone"].as_str(), vee["title"].as_str()),
+        (vee["phones"][0]["number"].as_str(), vee["title"].as_str()),
         (Some("123"), Some(""))
     );
     bob.post(
@@ -2024,7 +2030,10 @@ async fn tools_and_account() {
         .find(|x| x["id"] == vid)
         .unwrap()
         .clone();
-    assert_eq!(vee["phone"], "123", "a save without details keeps them");
+    assert_eq!(
+        vee["phones"][0]["number"], "123",
+        "a save without details keeps them"
+    );
     // New preferences: only the offered values are kept.
     let mut p = bob.get("/api/prefs").await;
     p["mark_read_seconds"] = json!(7);
@@ -2051,6 +2060,237 @@ async fn tools_and_account() {
     p["mark_read_seconds"] = json!(0);
     bob.post("/api/prefs", p).await;
     bob.req("DELETE", &format!("/api/contacts/{vid}"), None)
+        .await;
+}
+
+/// Fuller contacts (CSV with groups, photos, a card attached to a message), "Reply to list"
+/// and where a sent copy goes.
+#[tokio::test]
+async fn contacts_lists_and_sent_copies() {
+    if std::env::var("WEBMAIL_IT").as_deref() != Ok("1") {
+        eprintln!("skipped: set WEBMAIL_IT=1 with the dev stack running");
+        return;
+    }
+    let config = Config::from_env().unwrap();
+    let pool = db::connect(&config.database_url).await.unwrap();
+    let app = app(AppState::new(config, pool));
+    let tag: u32 = rand::random();
+    let bob = Client::login(&app, "bob@example.test", "bobpass")
+        .await
+        .unwrap();
+    let multipart = |fields: &[(&str, &str, &[u8])]| {
+        let mut form = Vec::new();
+        for (name, filename, data) in fields {
+            let disp = if filename.is_empty() {
+                format!("form-data; name=\"{name}\"")
+            } else {
+                format!("form-data; name=\"{name}\"; filename=\"{filename}\"")
+            };
+            form.extend_from_slice(
+                format!("--Bnd\r\nContent-Disposition: {disp}\r\n\r\n").as_bytes(),
+            );
+            form.extend_from_slice(data);
+            form.extend_from_slice(b"\r\n");
+        }
+        form.extend_from_slice(b"--Bnd--\r\n");
+        form
+    };
+    let send_form = |path: &'static str, form: Vec<u8>| {
+        let app = bob.app.clone();
+        let (cookie, csrf) = (bob.cookie.clone(), bob.csrf.clone());
+        async move {
+            let res = app
+                .oneshot(
+                    Request::post(path)
+                        .header(header::COOKIE, cookie)
+                        .header("x-csrf-token", csrf)
+                        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=Bnd")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            json_body(res).await
+        }
+    };
+    let contact = |email: String| {
+        let bob = &bob;
+        async move {
+            bob.get("/api/contacts")
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["email"] == email.as_str())
+                .cloned()
+        }
+    };
+
+    // ---- CSV (Gmail) with labels → groups.
+    let csv = format!(
+        "First Name,Last Name,Labels,E-mail 1 - Value,Phone 1 - Type,Phone 1 - Value,Birthday\r\nAnn,Csv,* myContacts ::: Team{tag},ann{tag}@example.test,Mobile,+976 1,1990-04-01\r\nBen,Csv,Team{tag},ben{tag}@example.test ::: ben.other{tag}@example.test,,,\r\n"
+    );
+    let r = send_form(
+        "/api/contacts/import",
+        multipart(&[("groups", "", b"1"), ("file", "c.csv", csv.as_bytes())]),
+    )
+    .await;
+    assert_eq!(r["imported"], 2, "{r}");
+    let ann = contact(format!("ann{tag}@example.test")).await.unwrap();
+    let ben = contact(format!("ben{tag}@example.test")).await.unwrap();
+    assert_eq!(ann["birthday"], "1990-04-01");
+    assert_eq!(ann["phones"][0]["kind"], "mobile");
+    assert_eq!(
+        ben["emails"],
+        json!([format!("ben.other{tag}@example.test")])
+    );
+    let groups = bob.get("/api/groups").await;
+    let team = groups
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == format!("Team{tag}"))
+        .expect("group created from the labels")
+        .clone();
+    assert_eq!(team["members"].as_array().unwrap().len(), 2);
+    // Autocomplete finds a contact by its other address.
+    let s = bob.get(&format!("/api/contacts?q=ben.other{tag}")).await;
+    assert!(
+        s.to_string().contains(&format!("ben{tag}@example.test")),
+        "{s}"
+    );
+
+    // ---- Photos: only real images, served under the sandbox policy.
+    let png: &[u8] = &[0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 0];
+    let aid = ann["id"].as_i64().unwrap();
+    let put = |body: Vec<u8>| {
+        let app = bob.app.clone();
+        let (cookie, csrf) = (bob.cookie.clone(), bob.csrf.clone());
+        async move {
+            app.oneshot(
+                Request::put(format!("/api/contacts/{aid}/photo"))
+                    .header(header::COOKIE, cookie)
+                    .header("x-csrf-token", csrf)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    assert_eq!(put(b"<svg onload=alert(1)>".to_vec()).await, 400);
+    assert_eq!(put(png.to_vec()).await, 204);
+    let res = bob
+        .req("GET", &format!("/api/contacts/{aid}/photo"), None)
+        .await;
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "image/png");
+    assert!(
+        res.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox")
+    );
+    assert_eq!(
+        contact(format!("ann{tag}@example.test")).await.unwrap()["has_photo"],
+        true
+    );
+
+    // ---- A list message with a contact card attached, imported into Inbox.
+    let vcf = format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Vic {tag}\r\nEMAIL:vic{tag}@example.test\r\nTEL;TYPE=work:70 00\r\nEND:VCARD\r\n"
+    );
+    let mbox = format!(
+        "From vic@x Thu Jan  1 00:00:00 2026\nFrom: Vic <vic{tag}@example.test>\nTo: devs@lists.example.test\nSubject: card {tag}\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nMessage-ID: <card{tag}@example.test>\nList-Post: <mailto:devs{tag}@lists.example.test>\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"b1\"\n\n--b1\nContent-Type: text/plain\n\nMy card.\n--b1\nContent-Type: text/vcard; name=\"vic.vcf\"\nContent-Disposition: attachment; filename=\"vic.vcf\"\n\n{vcf}--b1--\n"
+    );
+    let r = send_form(
+        "/api/messages/import",
+        multipart(&[
+            ("folder", "", b"INBOX"),
+            ("file", "m.mbox", mbox.as_bytes()),
+        ]),
+    )
+    .await;
+    assert_eq!(r["imported"], 1, "{r}");
+    let m = bob.wait_for("INBOX", &format!("card {tag}")).await;
+    let uid = m["uid"].as_u64().unwrap();
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={uid}"))
+        .await;
+    assert_eq!(d["list_post"], format!("devs{tag}@lists.example.test"));
+    assert_eq!(d["cards"][0]["email"], format!("vic{tag}@example.test"));
+    assert_eq!(d["sender_is_contact"], false);
+    let index = d["cards"][0]["index"].clone();
+    bob.post(
+        "/api/contacts/import-attachment",
+        json!({"folder": "INBOX", "uid": uid, "index": index}),
+    )
+    .await;
+    let vic = contact(format!("vic{tag}@example.test"))
+        .await
+        .expect("imported from the message");
+    assert_eq!(vic["phones"][0]["kind"], "work");
+    // Now the sender is a contact (looked up fresh, though the message is cached).
+    let d = bob
+        .get(&format!("/api/message?folder=INBOX&uid={uid}"))
+        .await;
+    assert_eq!(
+        (d["sender_is_contact"].as_bool(), d["sender_photo"].clone()),
+        (Some(true), Value::Null)
+    );
+
+    // ---- Where the sent copy goes: Sent by default, a chosen folder, or nowhere.
+    let folder = format!("Keep{tag}");
+    bob.post(
+        "/api/folders/create",
+        json!({"parent": null, "name": folder}),
+    )
+    .await;
+    let path = bob
+        .get("/api/folders")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == folder.as_str())
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (save_to, subject) in [
+        (Value::Null, format!("copy sent {tag}")),
+        (json!(path), format!("copy kept {tag}")),
+        (json!(""), format!("copy none {tag}")),
+    ] {
+        let mut msg = compose("alice@example.test", &subject, "x");
+        msg["save_to"] = save_to;
+        bob.post("/api/send", msg).await;
+    }
+    bob.wait_for("Sent", &format!("copy sent {tag}")).await;
+    bob.wait_for(&path, &format!("copy kept {tag}")).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sent = bob.list("Sent", &tag.to_string()).await;
+    assert!(
+        !sent
+            .iter()
+            .any(|m| m["subject"] == format!("copy kept {tag}")
+                || m["subject"] == format!("copy none {tag}")),
+        "only the default copy is in Sent"
+    );
+
+    // Clean up.
+    bob.post(
+        "/api/messages/delete",
+        json!({"folder": "INBOX", "uids": [uid]}),
+    )
+    .await;
+    bob.post("/api/folders/delete", json!({"folder": path}))
+        .await;
+    for c in [ann, ben, vic] {
+        bob.req("DELETE", &format!("/api/contacts/{}", c["id"]), None)
+            .await;
+    }
+    bob.req("DELETE", &format!("/api/groups/{}", team["id"]), None)
         .await;
 }
 

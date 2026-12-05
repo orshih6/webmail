@@ -5,6 +5,7 @@ export const SHORTCUTS: [string, string][] = [
 	['k / ↑', 'Previous message'],
 	['r', 'Reply'],
 	['a', 'Reply all'],
+	['l', 'Reply to the mailing list'],
 	['f', 'Forward'],
 	['s', 'Star / unstar'],
 	['u', 'Mark unread and close'],

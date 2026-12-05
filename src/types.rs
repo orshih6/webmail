@@ -173,6 +173,17 @@ pub struct MessageDetail {
     pub priority: u8,
     /// How to leave the mailing list this came from (List-Unsubscribe), if it says.
     pub unsubscribe: Option<Unsubscribe>,
+    /// The list's posting address (List-Post), for "Reply to list".
+    pub list_post: Option<String>,
+    /// People in attached contact cards (.vcf), for "Import contact".
+    pub cards: Vec<CardPreview>,
+    /// The sender is in the address book (not cached: contacts change).
+    #[serde(default)]
+    pub sender_is_contact: bool,
+    /// That contact's id when it has a photo (GET /api/contacts/{id}/photo).
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub sender_photo: Option<i64>,
 }
 
 /// RFC 2369 / RFC 8058 unsubscribe methods a list message offers.
@@ -313,6 +324,9 @@ pub struct ComposeRequest {
     /// Messages attached whole, as .eml (forward as attachment).
     #[serde(default)]
     pub attach_messages: Vec<MessageRef>,
+    /// Where the sent copy goes: absent = the Sent folder, "" = don't keep one, else a folder.
+    #[serde(default)]
+    pub save_to: Option<String>,
 }
 
 #[derive(Serialize, TS, Debug)]
@@ -396,6 +410,28 @@ pub struct Prefs {
     pub spellcheck: bool,
     /// Language new messages are written in, for the spell checker ("" = the browser's).
     pub compose_lang: String,
+    /// What to do when a message asks for a read receipt.
+    pub receipts: ReceiptPolicy,
+    /// Keep a reply's sent copy in the folder of the message it answers (Roundcube's
+    /// "Place replies in the folder of the message being replied to").
+    pub reply_in_folder: bool,
+}
+
+/// Roundcube's "On request for return receipt" choices.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ReceiptPolicy {
+    #[default]
+    Ask,
+    /// Send to anyone.
+    Always,
+    /// Send to my contacts, ask for everyone else.
+    ContactsElseAsk,
+    /// Send to my contacts, ignore everyone else.
+    ContactsElseIgnore,
+    /// Never send, don't ask.
+    Ignore,
 }
 
 pub const DEFAULT_LABELS: [&str; 5] = ["Important", "Work", "Personal", "To do", "Later"];
@@ -418,6 +454,8 @@ impl Default for Prefs {
             mark_read_seconds: 0,
             spellcheck: true,
             compose_lang: String::new(),
+            receipts: ReceiptPolicy::Ask,
+            reply_in_folder: false,
         }
     }
 }
@@ -507,11 +545,30 @@ pub struct Contact {
     pub email: String,
     /// False for addresses only collected from sent mail.
     pub saved: bool,
-    pub phone: String,
+    /// Addresses besides `email`.
+    pub emails: Vec<String>,
+    pub phones: Vec<Phone>,
+    pub nickname: String,
     pub organization: String,
+    pub department: String,
     /// Job title.
     pub title: String,
+    /// Postal address, free text (may span lines).
+    pub address: String,
+    pub website: String,
+    /// YYYY-MM-DD.
+    pub birthday: Option<String>,
     pub notes: String,
+    /// GET /api/contacts/{id}/photo serves it.
+    pub has_photo: bool,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Default)]
+#[ts(export)]
+pub struct Phone {
+    /// "mobile", "work", "home", "other" or "" (unspecified).
+    pub kind: String,
+    pub number: String,
 }
 
 #[derive(Deserialize, TS, Debug)]
@@ -522,11 +579,23 @@ pub struct ContactInput {
     pub name: String,
     pub email: String,
     #[serde(default)]
-    pub phone: String,
+    pub emails: Vec<String>,
+    #[serde(default)]
+    pub phones: Vec<Phone>,
+    #[serde(default)]
+    pub nickname: String,
     #[serde(default)]
     pub organization: String,
     #[serde(default)]
+    pub department: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub website: String,
+    #[serde(default)]
+    pub birthday: Option<String>,
     #[serde(default)]
     pub notes: String,
 }
@@ -781,6 +850,25 @@ pub struct ResponseInput {
     pub id: Option<i64>,
     pub name: String,
     pub text: String,
+}
+
+/// Someone in a vCard attachment.
+#[derive(Serialize, TS, Debug, Clone)]
+#[ts(export)]
+pub struct CardPreview {
+    /// The attachment it is in.
+    pub index: u32,
+    pub name: String,
+    pub email: String,
+}
+
+/// One attachment of one message.
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct AttachmentRef {
+    pub folder: String,
+    pub uid: u32,
+    pub index: u32,
 }
 
 #[derive(Deserialize, TS, Debug)]

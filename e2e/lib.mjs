@@ -81,8 +81,13 @@ export async function apiClient(email, password) {
   return async (method, path, body) => {
     const r = await patient(`${BASE}${path}`, {
       method,
-      headers: { cookie, 'x-csrf-token': csrf, ...(body ? { 'content-type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined
+      // FormData goes as multipart (fetch sets the boundary), a Blob as itself, else JSON.
+      headers: {
+        cookie,
+        'x-csrf-token': csrf,
+        ...(body instanceof Blob ? { 'content-type': body.type } : body && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {})
+      },
+      body: body instanceof FormData || body instanceof Blob ? body : body ? JSON.stringify(body) : undefined
     });
     if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${await r.text()}`);
     const text = await r.text();

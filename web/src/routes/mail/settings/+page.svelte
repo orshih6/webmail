@@ -16,6 +16,7 @@ import type { ResponseInput } from '$lib/api/types/ResponseInput';
 import type { Storage } from '$lib/api/types/Storage';
 import type { Template } from '$lib/api/types/Template';
 import type { Vacation } from '$lib/api/types/Vacation';
+import ContactForm from '$lib/components/ContactForm.svelte';
 import Icon from '$lib/components/Icon.svelte';
 import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import RichEditor from '$lib/components/RichEditor.svelte';
@@ -472,19 +473,23 @@ let filter = $state('');
 let newName = $state('');
 let newEmail = $state('');
 let editingContact = $state<number | null>(null);
-/** The contact being edited: every field the address book keeps. */
-let ed = $state({ name: '', email: '', phone: '', organization: '', title: '', notes: '' });
-function editContact(c: Contact) {
-	editingContact = c.id;
-	ed = {
-		name: c.name,
-		email: c.email,
-		phone: c.phone,
-		organization: c.organization,
-		title: c.title,
-		notes: c.notes
-	};
-}
+/** Import contacts' groups too (vCard CATEGORIES, Gmail labels, Outlook categories). */
+let importGroups = $state(true);
+/** Busts the browser's copy of a photo after it changes. */
+let photoBust = $state(0);
+const KIND_LABEL: Record<string, string> = {
+	mobile: 'Mobile',
+	work: 'Work',
+	home: 'Home',
+	other: 'Other',
+	'': 'Phone'
+};
+const birthdayText = (b: string) =>
+	new Date(`${b}T12:00:00`).toLocaleDateString(undefined, {
+		day: 'numeric',
+		month: 'long',
+		year: 'numeric'
+	});
 
 const shortcuts = SHORTCUTS;
 
@@ -618,14 +623,10 @@ async function addContact(e: SubmitEvent) {
 	}
 }
 
-async function saveContact(c: Contact) {
-	try {
-		await api<Contact>('POST', '/contacts', { id: c.id, ...ed });
-		editingContact = null;
-		await loadContacts();
-	} catch (e) {
-		fail(e);
-	}
+async function contactSaved() {
+	editingContact = null;
+	photoBust++;
+	await loadContacts();
 }
 
 async function deleteContact(c: Contact) {
@@ -677,6 +678,7 @@ async function importVcards(files: FileList | null) {
 	if (!files?.length) return;
 	const form = new FormData();
 	for (const f of files) form.append('file', f);
+	if (importGroups) form.append('groups', '1');
 	try {
 		const r = await api<{ imported: number; skipped: number }>('POST', '/contacts/import', form);
 		toast(
@@ -821,6 +823,12 @@ $effect(() => {
 						{#each [[0, 'As soon as I open them'], [5, 'After 5 seconds'], [10, 'After 10 seconds'], [20, 'After 20 seconds'], [30, 'After 30 seconds'], [-1, 'Never (I mark them)']] as [v, label] (v)}<option value={String(v)}>{label}</option>{/each}
 					</select>
 				</label>
+				<label class="line">
+					<span>When a message asks for a read receipt</span>
+					<select class="field small" value={app.prefs.receipts} onchange={(e) => savePrefs({ receipts: e.currentTarget.value as Prefs['receipts'] })}>
+						{#each [['ask', 'Ask me'], ['contacts_else_ask', 'Send to my contacts, ask for others'], ['contacts_else_ignore', 'Send to my contacts, ignore others'], ['always', 'Always send'], ['ignore', 'Never send']] as [v, label] (v)}<option value={v}>{label}</option>{/each}
+					</select>
+				</label>
 			</div>
 			<div class="group">
 				<h2>Writing</h2>
@@ -879,6 +887,10 @@ $effect(() => {
 			</div>
 			<div class="group">
 				<h2>Sending</h2>
+				<label class="line">
+					<input type="checkbox" checked={app.prefs.reply_in_folder} onchange={(e) => savePrefs({ reply_in_folder: e.currentTarget.checked })} />
+					<span>Keep my replies in the folder of the message I answer (instead of Sent)</span>
+				</label>
 				<label class="line">
 					<span>Undo send</span>
 					<select class="field small" value={String(app.prefs.undo_send_seconds)} onchange={(e) => savePrefs({ undo_send_seconds: Number(e.currentTarget.value) })}>
@@ -1308,9 +1320,10 @@ $effect(() => {
 				</div>
 			{/if}
 			<div class="io">
-				<button class="btn" onclick={() => vcardInput?.click()}><Icon name="upload" size={16} /> Import vCard</button>
+				<button class="btn" onclick={() => vcardInput?.click()}><Icon name="upload" size={16} /> Import vCard or CSV</button>
 				<a class="btn" href="/api/contacts/export{group ? `?group=${group.id}` : ''}" download><Icon name="download" size={16} /> Export {group ? group.name : 'all'}</a>
-				<input bind:this={vcardInput} type="file" accept=".vcf,text/vcard" multiple class="sr-only" tabindex="-1" aria-hidden="true" onchange={(e) => importVcards(e.currentTarget.files)} />
+				<input bind:this={vcardInput} type="file" accept=".vcf,.csv,text/vcard,text/csv" multiple class="sr-only" tabindex="-1" aria-hidden="true" onchange={(e) => importVcards(e.currentTarget.files)} />
+				<label class="line import-groups"><input type="checkbox" bind:checked={importGroups} /> <span>Import their groups too</span></label>
 			</div>
 			<form class="add" onsubmit={addContact}>
 				<input class="field" placeholder="Name" bind:value={newName} aria-label="Name" />
@@ -1325,36 +1338,35 @@ $effect(() => {
 				{#each shown as c (c.id)}
 					<li>
 						{#if editingContact === c.id}
-							<form
-								class="contact-form"
-								onsubmit={(e) => {
-									e.preventDefault();
-									saveContact(c);
-								}}
-							>
-								<label><span>Name</span><input class="field" bind:value={ed.name} maxlength="200" /></label>
-								<label><span>Email</span><input class="field" type="email" required bind:value={ed.email} /></label>
-								<label><span>Phone</span><input class="field" type="tel" bind:value={ed.phone} maxlength="64" /></label>
-								<label><span>Organization</span><input class="field" bind:value={ed.organization} maxlength="200" /></label>
-								<label><span>Job title</span><input class="field" bind:value={ed.title} maxlength="200" /></label>
-								<label class="wide"><span>Notes</span><textarea class="field" rows="3" bind:value={ed.notes} maxlength="5000"></textarea></label>
-								<div class="wide actions-row">
-									<button class="btn primary" type="submit">Save</button>
-									<button class="btn" type="button" onclick={() => (editingContact = null)}>Cancel</button>
-								</div>
-							</form>
+							<ContactForm contact={c} onsaved={contactSaved} oncancel={() => (editingContact = null)} />
 						{:else}
-							<div class="avatar" aria-hidden="true">{(c.name || c.email).charAt(0).toUpperCase()}</div>
+							{#if c.has_photo}
+								<img class="avatar" src="/api/contacts/{c.id}/photo?v={photoBust}" alt="" />
+							{:else}
+								<div class="avatar" aria-hidden="true">{(c.name || c.email).charAt(0).toUpperCase()}</div>
+							{/if}
 							<div class="card-main">
-								<strong>{c.name || c.email}</strong>
-								{#if c.name}<div class="sub">{c.email}</div>{/if}
-								{#if c.title || c.organization || c.phone}
+								<strong>{c.name || c.email}{#if c.nickname}<span class="sub"> · {c.nickname}</span>{/if}</strong>
+								{#if c.name}<div class="sub">{c.email}{#if c.emails.length}{' '}<span title={c.emails.join(', ')}>+{c.emails.length} more</span>{/if}</div>{/if}
+								{#if c.title || c.organization || c.department}
+									<div class="sub details">{[c.title, [c.organization, c.department].filter(Boolean).join(', ')].filter(Boolean).join(' · ')}</div>
+								{/if}
+								{#if c.phones.length}
 									<div class="sub details">
-										{[c.title, c.organization].filter(Boolean).join(' · ')}{#if c.phone}{#if c.title || c.organization}{' · '}{/if}<a
-												href="tel:{c.phone.replace(/[^+\d]/g, '')}">{c.phone}</a
+										{#each c.phones as p, i (i)}{#if i}{' · '}{/if}{KIND_LABEL[p.kind] ?? 'Phone'}
+											<a href="tel:{p.number.replace(/[^+\d]/g, '')}">{p.number}</a>{/each}
+									</div>
+								{/if}
+								{#if c.birthday || c.website}
+									<div class="sub details">
+										{#if c.birthday}Birthday {birthdayText(c.birthday)}{/if}{#if c.birthday && c.website}{' · '}{/if}{#if c.website}<a
+												href={c.website}
+												target="_blank"
+												rel="noopener noreferrer">{c.website.replace(/^https?:\/\//, '')}</a
 											>{/if}
 									</div>
 								{/if}
+								{#if c.address}<div class="sub notes">{c.address}</div>{/if}
 								{#if c.notes}<div class="sub notes">{c.notes}</div>{/if}
 							</div>
 							<button class="icon-btn" title="Write to {c.email}" aria-label="Write" onclick={() => goto(`/mail/compose?${qs({ to: c.name ? `${c.name} <${c.email}>` : c.email })}`)}><Icon name="pen" /></button>
@@ -1364,7 +1376,7 @@ $effect(() => {
 							<button
 								class="icon-btn"
 								aria-label="Edit contact"
-								onclick={() => editContact(c)}><Icon name="draft" /></button
+								onclick={() => (editingContact = c.id)}><Icon name="draft" /></button
 							>
 							<button class="icon-btn" aria-label="Delete contact" onclick={() => deleteContact(c)}><Icon name="trash" /></button>
 						{/if}
@@ -1585,8 +1597,12 @@ $effect(() => {
 	.filter {
 		margin-bottom: 8px;
 	}
-	.contacts .field {
-		height: 32px;
+	.import-groups {
+		margin: 0;
+		font-size: 13px;
+	}
+	img.avatar {
+		object-fit: cover;
 	}
 	.avatar {
 		flex: none;
@@ -1602,40 +1618,6 @@ $effect(() => {
 	.empty {
 		color: var(--text-faint);
 		border: 0 !important;
-	}
-	.contact-form {
-		flex: 1;
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 10px 12px;
-		padding: 12px;
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		background: var(--bg-soft);
-	}
-	.contact-form label {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		font-size: 12.5px;
-		color: var(--text-soft);
-	}
-	.contact-form .wide {
-		grid-column: 1 / -1;
-	}
-	.contact-form textarea {
-		height: auto;
-		padding: 8px 10px;
-		resize: vertical;
-	}
-	.actions-row {
-		display: flex;
-		gap: 8px;
-	}
-	@media (max-width: 520px) {
-		.contact-form {
-			grid-template-columns: 1fr;
-		}
 	}
 	.details a {
 		color: inherit;

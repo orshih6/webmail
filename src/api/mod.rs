@@ -102,6 +102,16 @@ pub fn router(state: &AppState) -> Router<AppState> {
         )
         .route("/contacts/export", get(tools::contacts_export))
         .route("/contacts/import", post(tools::contacts_import))
+        .route(
+            "/contacts/import-attachment",
+            post(tools::contacts_import_attachment),
+        )
+        .route(
+            "/contacts/{id}/photo",
+            get(tools::contact_photo)
+                .put(tools::contact_photo_set)
+                .delete(tools::contact_photo_delete),
+        )
         .route("/drafts", post(compose::save_draft))
         .route_layer(middleware::from_fn_with_state(slow, deadline));
 

@@ -13,7 +13,7 @@ export class ApiError extends Error {
 	}
 }
 
-type Method = 'GET' | 'POST' | 'DELETE';
+type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 let reauthPending: Promise<boolean> | null = null;
 
@@ -47,8 +47,10 @@ export async function api<T = void>(
 ): Promise<T> {
 	const headers: Record<string, string> = {};
 	const init: RequestInit = { method, headers, credentials: 'same-origin', signal };
-	if (body instanceof FormData) {
+	if (body instanceof FormData || body instanceof Blob) {
+		// A Blob goes as itself (e.g. a contact photo), with its own type.
 		init.body = body;
+		if (body instanceof Blob && body.type) headers['content-type'] = body.type;
 	} else if (body !== undefined) {
 		headers['content-type'] = 'application/json';
 		init.body = JSON.stringify(body);

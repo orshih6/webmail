@@ -160,6 +160,50 @@ const askReceipt = $derived.by(() => {
 });
 let receiptBusy = $state(false);
 
+/** Settings → "When a message asks for a read receipt", for this sender. */
+const receiptPolicy = $derived.by((): 'send' | 'ignore' | 'ask' => {
+	const contact = !!detail?.sender_is_contact;
+	switch (app.prefs.receipts) {
+		case 'always':
+			return 'send';
+		case 'ignore':
+			return 'ignore';
+		case 'contacts_else_ask':
+			return contact ? 'send' : 'ask';
+		case 'contacts_else_ignore':
+			return contact ? 'send' : 'ignore';
+		default:
+			return 'ask';
+	}
+});
+// Send by itself when the user chose that — only now that the message is on screen, and
+// once (the server refuses a second one: $MDNSent).
+let autoReceipt = '';
+$effect(() => {
+	if (!askReceipt || receiptPolicy !== 'send' || receiptBusy) return;
+	const k = `${folder}/${uid}`;
+	if (autoReceipt === k) return;
+	autoReceipt = k;
+	answerReceipt(true);
+});
+
+// ---- Contact cards attached (.vcf) -----------------------------------------------------------
+let cardsAdded = $state('');
+async function importCards() {
+	if (!detail) return;
+	try {
+		let n = 0;
+		for (const index of new Set(detail.cards.map((c) => c.index))) {
+			const r = await api<{ imported: number }>('POST', '/contacts/import-attachment', { folder, uid, index });
+			n += r.imported;
+		}
+		cardsAdded = `${folder}/${uid}`;
+		toast(n === 1 ? `${detail.cards[0].name || detail.cards[0].email} added to contacts` : `${n} contacts added`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
 async function answerReceipt(send: boolean) {
 	if (!detail) return;
 	receiptBusy = true;
@@ -324,9 +368,13 @@ const imageAttachments = $derived(
 				{#if detail.priority >= 4}<span class="prio low">Low priority</span>{/if}
 			</h2>
 			<div class="meta">
-				<div class="avatar" aria-hidden="true">
-					{(display(detail.from) || '?').trim().charAt(0).toUpperCase()}
-				</div>
+				{#if detail.sender_photo}
+					<img class="avatar" src="/api/contacts/{detail.sender_photo}/photo" alt="" />
+				{:else}
+					<div class="avatar" aria-hidden="true">
+						{(display(detail.from) || '?').trim().charAt(0).toUpperCase()}
+					</div>
+				{/if}
 				<div class="who">
 					<div>
 						<strong>{display(detail.from)}</strong>
@@ -364,7 +412,18 @@ const imageAttachments = $derived(
 			</div>
 		{/if}
 
-		{#if askReceipt}
+		{#if detail.cards.length && cardsAdded !== `${folder}/${uid}`}
+			<div class="notice">
+				<Icon name="userPlus" size={16} />
+				<span
+					>{detail.cards.length === 1
+						? `Contact card: ${detail.cards[0].name ? `${detail.cards[0].name} <${detail.cards[0].email}>` : detail.cards[0].email}`
+						: `${detail.cards.length} contact cards attached`}</span
+				>
+				<button class="btn small" onclick={importCards}>{detail.cards.length === 1 ? 'Add to contacts' : 'Add all to contacts'}</button>
+			</div>
+		{/if}
+		{#if askReceipt && receiptPolicy === 'ask'}
 			<div class="notice receipt" role="region" aria-label="Read receipt request">
 				<Icon name="mailOpen" size={16} />
 				<span class="why">{display(detail.from) || 'The sender'} asked to be told when you open this message.</span>
@@ -505,6 +564,9 @@ const imageAttachments = $derived(
 		display: flex;
 		gap: 12px;
 		align-items: flex-start;
+	}
+	img.avatar {
+		object-fit: cover;
 	}
 	.avatar {
 		flex: none;

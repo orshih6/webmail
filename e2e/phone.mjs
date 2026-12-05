@@ -119,7 +119,7 @@ const c = await bob('POST', '/api/contacts', { id: null, name: `Pho ${tag}`, ema
 await p.goto(base + '/mail/settings?tab=contacts');
 await p.waitForSelector(`.contacts li:has-text("Pho ${tag}")`);
 await p.click(`.contacts li:has-text("Pho ${tag}") button[aria-label="Edit contact"]`);
-await p.fill('.contact-form label:has-text("Phone") input', '+976 9900 1234');
+await p.fill('.contact-form input[aria-label="Phone 1"]', '+976 9900 1234');
 await p.fill('.contact-form label:has-text("Organization") input', 'Acme');
 await p.fill('.contact-form label:has-text("Job title") input', 'Buyer');
 await p.fill('.contact-form label:has-text("Notes") textarea', 'Met at the fair');

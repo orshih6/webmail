@@ -125,14 +125,17 @@ pub struct NewSend<'a> {
     pub stored: &'a [u8],
     pub reply_of: Option<Ref>,
     pub forward_of: Option<Ref>,
+    /// None: the Sent folder; Some(""): keep no copy; Some(folder): there.
+    pub save_to: Option<String>,
 }
 
 pub async fn add_send(st: &AppState, auth: &Auth, s: NewSend<'_>) -> AppResult<i64> {
     remember(st, auth).await?;
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO scheduled_sends
-           (owner, send_at, subject, recipients, envelope_to, wire, stored, reply_of, forward_of)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+           (owner, send_at, subject, recipients, envelope_to, wire, stored, reply_of, forward_of,
+            save_to)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
     )
     .bind(&auth.email)
     .bind(s.send_at)
@@ -143,6 +146,7 @@ pub async fn add_send(st: &AppState, auth: &Auth, s: NewSend<'_>) -> AppResult<i
     .bind(s.stored)
     .bind(s.reply_of.map(Json))
     .bind(s.forward_of.map(Json))
+    .bind(s.save_to)
     .fetch_one(&st.db)
     .await?;
     Ok(id)
@@ -182,6 +186,7 @@ type SendRow = (
     Option<Json<Ref>>,
     Option<Json<Ref>>,
     i32,
+    Option<String>,
 );
 
 async fn due_sends(st: &AppState) -> AppResult<()> {
@@ -193,11 +198,11 @@ async fn due_sends(st: &AppState) -> AppResult<()> {
                       WHERE error IS NULL AND send_at <= now()
                         AND (next_try IS NULL OR next_try <= now())
                       ORDER BY send_at LIMIT 20 FOR UPDATE SKIP LOCKED)
-         RETURNING id, owner, envelope_to, wire, stored, reply_of, forward_of, attempts",
+         RETURNING id, owner, envelope_to, wire, stored, reply_of, forward_of, attempts, save_to",
     )
     .fetch_all(&st.db)
     .await?;
-    for (id, owner, to, wire, stored, reply_of, forward_of, attempts) in rows {
+    for (id, owner, to, wire, stored, reply_of, forward_of, attempts, save_to) in rows {
         let fail = |msg: String| async move {
             sqlx::query("UPDATE scheduled_sends SET error = $2 WHERE id = $1")
                 .bind(id)
@@ -230,6 +235,7 @@ async fn due_sends(st: &AppState) -> AppResult<()> {
                     &stored,
                     reply_of.map(|j| j.0),
                     forward_of.map(|j| j.0),
+                    save_to.as_deref(),
                 )
                 .await
                 {
@@ -255,11 +261,12 @@ async fn file_sent(
     stored: &[u8],
     reply_of: Option<Ref>,
     forward_of: Option<Ref>,
+    save_to: Option<&str>,
 ) -> AppResult<()> {
     let mut c = st.pool.get(auth).await?;
     let sp = ops::specials(c.s()).await?;
-    if let Some(sent) = sp.sent.as_deref() {
-        ops::append(c.s(), sent, "(\\Seen)", stored).await?;
+    if let Some(folder) = crate::compose::sent_copy_folder(save_to, sp.sent.as_deref()) {
+        ops::append(c.s(), &folder, "(\\Seen)", stored).await?;
     }
     for (r, flag) in [(reply_of, "\\Answered"), (forward_of, "$Forwarded")] {
         if let Some(r) = r

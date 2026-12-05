@@ -46,4 +46,8 @@ priority: number | null,
 /**
  * Messages attached whole, as .eml (forward as attachment).
  */
-attach_messages: Array<MessageRef>, };
+attach_messages: Array<MessageRef>, 
+/**
+ * Where the sent copy goes: absent = the Sent folder, "" = don't keep one, else a folder.
+ */
+save_to: string | null, };

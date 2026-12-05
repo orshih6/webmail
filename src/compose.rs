@@ -35,10 +35,63 @@ pub struct InlineImage {
 
 /// Outgoing HTML is cleaned too: the user's own editor produced it, but nothing guarantees
 /// the request did, and we never want to be the server that sent script to someone.
+/// CSS the editor writes (colour, font, size, alignment, indent, table borders) and nothing
+/// else: no url(), no expressions, no positioning that could cover the reader's screen.
+pub fn safe_style(style: &str) -> Option<String> {
+    const ALLOWED: &[&str] = &[
+        "color",
+        "background-color",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "text-decoration",
+        "text-decoration-line",
+        "text-align",
+        "margin",
+        "margin-left",
+        "margin-right",
+        "padding",
+        "padding-left",
+        "border",
+        "border-collapse",
+        "min-width",
+        "width",
+        "vertical-align",
+    ];
+    let mut out = Vec::new();
+    for decl in style.split(';') {
+        let Some((prop, value)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim().to_ascii_lowercase();
+        let value = value.trim();
+        let lower = value.to_ascii_lowercase();
+        let bad = value.len() > 200
+            || value.is_empty()
+            || [
+                "url(",
+                "expression",
+                "javascript:",
+                "\\",
+                "<",
+                "@",
+                "var(",
+                "attr(",
+            ]
+            .iter()
+            .any(|b| lower.contains(b));
+        if ALLOWED.contains(&prop.as_str()) && !bad {
+            out.push(format!("{prop}: {value}"));
+        }
+    }
+    (!out.is_empty()).then(|| out.join("; "))
+}
+
 pub fn clean_outgoing_html(html: &str) -> String {
     use std::{borrow::Cow, collections::HashSet};
     let mut b = ammonia::Builder::default();
-    b.add_generic_attributes(&["align"])
+    b.add_generic_attributes(&["align", "style"])
         .url_schemes(HashSet::from(["http", "https", "mailto", "cid", "data"]))
         .link_rel(Some("noopener noreferrer"))
         .attribute_filter(|element, attribute, value| match (element, attribute) {
@@ -52,9 +105,21 @@ pub fn clean_outgoing_html(html: &str) -> String {
                 (v.starts_with("http:") || v.starts_with("https:") || v.starts_with("mailto:"))
                     .then_some(Cow::Borrowed(value))
             }
+            (_, "style") => safe_style(value).map(Cow::Owned),
             _ => Some(Cow::Borrowed(value)),
         });
     b.clean(html).to_string()
+}
+
+/// Where a sent message's copy goes: the Sent folder unless the sender chose another, or
+/// none ("Save sent message in: don't save", as Roundcube offers).
+pub fn sent_copy_folder(save_to: Option<&str>, sent: Option<&str>) -> Option<String> {
+    match save_to.map(str::trim) {
+        None => sent.map(str::to_owned),
+        Some("") => None,
+        Some(f) if f.len() <= 500 && !f.chars().any(char::is_control) => Some(f.to_owned()),
+        Some(_) => sent.map(str::to_owned),
+    }
 }
 
 pub struct Outgoing {
@@ -373,6 +438,7 @@ mod tests_support {
             send_at: None,
             priority: None,
             attach_messages: vec![],
+            save_to: None,
         }
     }
 }
@@ -505,5 +571,21 @@ mod html_tests {
         assert!(d.html.unwrap().contains("data:image/png;base64,UE5H"));
         assert_eq!(d.text.unwrap().trim(), "Hi Bob");
         assert_eq!(d.attachments.len(), 1);
+    }
+
+    #[test]
+    fn outgoing_styles() {
+        let h = clean_outgoing_html(
+            r#"<p style="text-align: center; position: fixed; color: rgb(201, 42, 42)">x</p><span style="background-image: url(http://t/x); font-family: Georgia, serif">y</span><table><tr><td style="border: 1px solid #ccc; behavior: url(a)">z</td></tr></table><b style="color: expression(alert(1))">w</b>"#,
+        );
+        assert!(
+            h.contains(r#"style="text-align: center; color: rgb(201, 42, 42)""#),
+            "{h}"
+        );
+        assert!(h.contains(r#"style="font-family: Georgia, serif""#), "{h}");
+        assert!(h.contains(r#"style="border: 1px solid #ccc""#), "{h}");
+        assert!(!h.contains("url("), "{h}");
+        assert!(!h.contains("expression"), "{h}");
+        assert!(!h.contains("position"), "{h}");
     }
 }

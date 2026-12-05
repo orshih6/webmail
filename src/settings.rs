@@ -9,7 +9,7 @@ use crate::{
     error::{AppError, AppResult},
     types::{
         Address, Contact, ContactGroup, ContactGroupInput, ContactInput, Identity, IdentityInput,
-        Prefs, Response, ResponseInput, Suggestion, Template, TemplateInput,
+        Phone, Prefs, Response, ResponseInput, Suggestion, Template, TemplateInput,
     },
 };
 
@@ -234,7 +234,31 @@ pub async fn delete_identity(db: &PgPool, owner: &str, id: i64) -> AppResult<Vec
     identities(db, owner).await
 }
 
-type ContactRow = (i64, String, String, bool, String, String, String, String);
+type ContactRow = (
+    i64,
+    String,
+    String,
+    bool,
+    Vec<String>,
+    Json<Vec<Phone>>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    bool,
+);
+
+/// Every column a Contact is built from, in ContactRow's order.
+macro_rules! contact_cols {
+    () => {
+        "id, name, email, saved, more_emails, phones, nickname, organization, department, \
+         title, address, website, to_char(birthday, 'YYYY-MM-DD'), notes, photo IS NOT NULL"
+    };
+}
 
 fn contact(r: ContactRow) -> Contact {
     Contact {
@@ -242,50 +266,177 @@ fn contact(r: ContactRow) -> Contact {
         name: r.1,
         email: r.2,
         saved: r.3,
-        phone: r.4,
-        organization: r.5,
-        title: r.6,
-        notes: r.7,
+        emails: r.4,
+        phones: r.5.0,
+        nickname: r.6,
+        organization: r.7,
+        department: r.8,
+        title: r.9,
+        address: r.10,
+        website: r.11,
+        birthday: r.12,
+        notes: r.13,
+        has_photo: r.14,
     }
 }
 
-/// Notes may span lines; everything else on a contact is one line.
-fn clean_notes(s: &str) -> AppResult<String> {
+/// Free text that may span lines (notes, postal address).
+fn clean_text(s: &str, field: &str, max: usize) -> AppResult<String> {
     let s = s.trim().replace("\r\n", "\n");
-    if s.len() > 5000 {
-        return Err(AppError::BadRequest("notes are too long".into()));
+    if s.len() > max {
+        return Err(AppError::BadRequest(format!("{field} is too long")));
     }
     Ok(s.chars()
         .filter(|c| *c == '\n' || !c.is_control())
         .collect())
 }
 
+/// A contact's fields, checked: what save_contact writes.
+struct CleanContact {
+    name: String,
+    email: String,
+    emails: Vec<String>,
+    phones: Vec<Phone>,
+    nickname: String,
+    organization: String,
+    department: String,
+    title: String,
+    address: String,
+    website: String,
+    birthday: Option<String>,
+    notes: String,
+}
+
+fn clean_contact(c: &ContactInput) -> AppResult<CleanContact> {
+    let address_ok = |e: &str| lettre::Address::from_str(e).is_ok();
+    let email = clean_line(&c.email, "email", 254)?;
+    if !address_ok(&email) {
+        return Err(AppError::BadRequest("not an email address".into()));
+    }
+    let mut emails: Vec<String> = Vec::new();
+    for e in &c.emails {
+        let e = clean_line(e, "email", 254)?;
+        if e.is_empty() || e.eq_ignore_ascii_case(&email) {
+            continue;
+        }
+        if !address_ok(&e) {
+            return Err(AppError::BadRequest(format!("{e} is not an email address")));
+        }
+        if !emails.iter().any(|x| x.eq_ignore_ascii_case(&e)) {
+            emails.push(e);
+        }
+    }
+    emails.truncate(10);
+    let mut phones = Vec::new();
+    for p in c.phones.iter().take(10) {
+        let number = clean_line(&p.number, "phone", 64)?;
+        if number.is_empty() {
+            continue;
+        }
+        let kind = match p.kind.as_str() {
+            k @ ("mobile" | "work" | "home" | "other") => k.to_owned(),
+            _ => String::new(),
+        };
+        phones.push(Phone { kind, number });
+    }
+    let website = clean_line(&c.website, "website", 500)?;
+    let website = if website.is_empty()
+        || website.starts_with("http://")
+        || website.starts_with("https://")
+    {
+        website
+    } else if !website.contains("://") && !website.contains(' ') {
+        format!("https://{website}")
+    } else {
+        return Err(AppError::BadRequest(
+            "the website must be an http(s) address".into(),
+        ));
+    };
+    let birthday =
+        match c
+            .birthday
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
+            None => None,
+            Some(b) => Some(parse_birthday(b).ok_or_else(|| {
+                AppError::BadRequest("birthday: use a date like 1990-04-01".into())
+            })?),
+        };
+    Ok(CleanContact {
+        name: clean_line(&c.name, "name", 200)?,
+        email,
+        emails,
+        phones,
+        nickname: clean_line(&c.nickname, "nickname", 100)?,
+        organization: clean_line(&c.organization, "organization", 200)?,
+        department: clean_line(&c.department, "department", 200)?,
+        title: clean_line(&c.title, "job title", 200)?,
+        address: clean_text(&c.address, "address", 1000)?,
+        website,
+        birthday,
+        notes: clean_text(&c.notes, "notes", 5000)?,
+    })
+}
+
+/// YYYY-MM-DD (or vCard's YYYYMMDD) of a real date, as YYYY-MM-DD.
+pub fn parse_birthday(s: &str) -> Option<String> {
+    let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() != 8 || !(s.len() == 8 || s.len() == 10) {
+        return None;
+    }
+    let (y, m, day) = (
+        d[0..4].parse::<u32>().ok()?,
+        d[4..6].parse::<u32>().ok()?,
+        d[6..8].parse::<u32>().ok()?,
+    );
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    ((1800..=2200).contains(&y) && (1..=12).contains(&m) && day >= 1 && day <= days[m as usize - 1])
+        .then(|| format!("{y:04}-{m:02}-{day:02}"))
+}
+
 /// Autocomplete when `q` is set (10 best, most used first); otherwise the saved address
-/// book, alphabetically.
+/// book, alphabetically. A contact's other addresses match too.
 pub async fn contacts(db: &PgPool, owner: &str, q: Option<&str>) -> AppResult<Vec<Contact>> {
     let rows: Vec<ContactRow> = match q.map(str::trim).filter(|q| !q.is_empty()) {
         Some(q) => {
             let pat = format!("%{}%", q.replace(['\\', '%', '_'], ""));
-            sqlx::query_as(
-                "SELECT id, name, email, saved, phone, organization, title, notes FROM contacts
-                 WHERE owner = $1 AND (email ILIKE $2 OR name ILIKE $2)
+            sqlx::query_as(concat!(
+                "SELECT ",
+                contact_cols!(),
+                " FROM contacts
+                 WHERE owner = $1 AND (email ILIKE $2 OR name ILIKE $2 OR nickname ILIKE $2
+                       OR EXISTS (SELECT 1 FROM unnest(more_emails) e WHERE e ILIKE $2))
                  ORDER BY saved DESC, use_count DESC, last_used_at DESC NULLS LAST
-                 LIMIT 10",
-
-            )
-
+                 LIMIT 10"
+            ))
             .bind(owner)
             .bind(pat)
             .fetch_all(db)
             .await?
         }
         None => {
-            sqlx::query_as(
-                "SELECT id, name, email, saved, phone, organization, title, notes FROM contacts WHERE owner = $1 AND saved
-                 ORDER BY lower(coalesce(nullif(name, ''), email))",
-
-            )
-
+            sqlx::query_as(concat!(
+                "SELECT ",
+                contact_cols!(),
+                " FROM contacts WHERE owner = $1 AND saved
+                 ORDER BY lower(coalesce(nullif(name, ''), email))"
+            ))
             .bind(owner)
             .fetch_all(db)
             .await?
@@ -294,32 +445,33 @@ pub async fn contacts(db: &PgPool, owner: &str, q: Option<&str>) -> AppResult<Ve
     Ok(rows.into_iter().map(contact).collect())
 }
 
+/// Saves a contact. With an id, every field is replaced. Without one (new contact, import,
+/// "add to contacts"), an existing contact with that address is updated: fields given now
+/// fill in, fields left blank keep what was there.
 pub async fn save_contact(db: &PgPool, owner: &str, c: &ContactInput) -> AppResult<Contact> {
-    let name = clean_line(&c.name, "name", 200)?;
-    let email = clean_line(&c.email, "email", 254)?;
-    lettre::Address::from_str(&email)
-        .map_err(|_| AppError::BadRequest("not an email address".into()))?;
-    let phone = clean_line(&c.phone, "phone", 64)?;
-    let organization = clean_line(&c.organization, "organization", 200)?;
-    let title = clean_line(&c.title, "job title", 200)?;
-    let notes = clean_notes(&c.notes)?;
-
+    let k = clean_contact(c)?;
     let row: Option<ContactRow> = match c.id {
-        Some(id) => sqlx::query_as(
-            "UPDATE contacts SET name = $3, email = $4, saved = true,
-                 phone = $5, organization = $6, title = $7, notes = $8
-                 WHERE id = $1 AND owner = $2 RETURNING id, name, email, saved, phone, organization, title, notes",
-
-        )
-
+        Some(id) => sqlx::query_as(concat!(
+            "UPDATE contacts SET name = $3, email = $4, saved = true, more_emails = $5,
+                 phones = $6, nickname = $7, organization = $8, department = $9, title = $10,
+                 address = $11, website = $12, birthday = $13::date, notes = $14
+             WHERE id = $1 AND owner = $2 RETURNING ",
+            contact_cols!()
+        ))
         .bind(id)
         .bind(owner)
-        .bind(&name)
-        .bind(&email)
-        .bind(&phone)
-        .bind(&organization)
-        .bind(&title)
-        .bind(&notes)
+        .bind(&k.name)
+        .bind(&k.email)
+        .bind(&k.emails)
+        .bind(Json(&k.phones))
+        .bind(&k.nickname)
+        .bind(&k.organization)
+        .bind(&k.department)
+        .bind(&k.title)
+        .bind(&k.address)
+        .bind(&k.website)
+        .bind(&k.birthday)
+        .bind(&k.notes)
         .fetch_optional(db)
         .await
         .map_err(unique_violation)?,
@@ -331,33 +483,111 @@ pub async fn save_contact(db: &PgPool, owner: &str, c: &ContactInput) -> AppResu
             if n.0 >= MAX_CONTACTS {
                 return Err(AppError::BadRequest("address book is full".into()));
             }
-            // Saving an address that was only collected promotes it. Details given now fill
-            // in; ones left blank keep what was there (an import doesn't wipe a phone number).
-            sqlx::query_as(
-                "INSERT INTO contacts (owner, name, email, saved, phone, organization, title, notes)
-                 VALUES ($1, $2, $3, true, $4, $5, $6, $7)
-                 ON CONFLICT (owner, lower(email)) DO UPDATE
-                   SET name = EXCLUDED.name, saved = true,
-                       phone = coalesce(nullif(EXCLUDED.phone, ''), contacts.phone),
-                       organization = coalesce(nullif(EXCLUDED.organization, ''), contacts.organization),
-                       title = coalesce(nullif(EXCLUDED.title, ''), contacts.title),
-                       notes = coalesce(nullif(EXCLUDED.notes, ''), contacts.notes)
-                 RETURNING id, name, email, saved, phone, organization, title, notes",
-
-            )
-
+            // Saving an address that was only collected promotes it.
+            sqlx::query_as(concat!(
+                "INSERT INTO contacts (owner, name, email, saved, more_emails, phones, nickname,
+                     organization, department, title, address, website, birthday, notes)
+                 VALUES ($1, $2, $3, true, $4, $5, $6, $7, $8, $9, $10, $11, $12::date, $13)
+                 ON CONFLICT (owner, lower(email)) DO UPDATE SET
+                   name = coalesce(nullif(EXCLUDED.name, ''), contacts.name), saved = true,
+                   more_emails = CASE WHEN cardinality(EXCLUDED.more_emails) = 0
+                                      THEN contacts.more_emails ELSE EXCLUDED.more_emails END,
+                   phones = CASE WHEN EXCLUDED.phones = '[]'::jsonb
+                                 THEN contacts.phones ELSE EXCLUDED.phones END,
+                   nickname = coalesce(nullif(EXCLUDED.nickname, ''), contacts.nickname),
+                   organization = coalesce(nullif(EXCLUDED.organization, ''), contacts.organization),
+                   department = coalesce(nullif(EXCLUDED.department, ''), contacts.department),
+                   title = coalesce(nullif(EXCLUDED.title, ''), contacts.title),
+                   address = coalesce(nullif(EXCLUDED.address, ''), contacts.address),
+                   website = coalesce(nullif(EXCLUDED.website, ''), contacts.website),
+                   birthday = coalesce(EXCLUDED.birthday, contacts.birthday),
+                   notes = coalesce(nullif(EXCLUDED.notes, ''), contacts.notes)
+                 RETURNING ",
+                contact_cols!()
+            ))
             .bind(owner)
-            .bind(&name)
-            .bind(&email)
-            .bind(&phone)
-            .bind(&organization)
-            .bind(&title)
-            .bind(&notes)
+            .bind(&k.name)
+            .bind(&k.email)
+            .bind(&k.emails)
+            .bind(Json(&k.phones))
+            .bind(&k.nickname)
+            .bind(&k.organization)
+            .bind(&k.department)
+            .bind(&k.title)
+            .bind(&k.address)
+            .bind(&k.website)
+            .bind(&k.birthday)
+            .bind(&k.notes)
             .fetch_optional(db)
             .await?
         }
     };
     row.map(contact).ok_or(AppError::NotFound)
+}
+
+/// Photos: png, jpeg, gif or webp, checked by their first bytes, up to 256 KB.
+pub const MAX_PHOTO: usize = 256 * 1024;
+pub fn photo_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() > MAX_PHOTO {
+        return None;
+    }
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Sets (or with `None` removes) a saved contact's photo.
+pub async fn set_photo(db: &PgPool, owner: &str, id: i64, photo: Option<&[u8]>) -> AppResult<()> {
+    let kind = match photo {
+        Some(b) => Some(photo_type(b).ok_or_else(|| {
+            AppError::BadRequest("the photo must be a PNG, JPEG, GIF or WebP up to 256 KB".into())
+        })?),
+        None => None,
+    };
+    let done = sqlx::query(
+        "UPDATE contacts SET photo = $3, photo_type = coalesce($4, '') WHERE id = $1 AND owner = $2",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(photo)
+    .bind(kind)
+    .execute(db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+pub async fn photo(db: &PgPool, owner: &str, id: i64) -> AppResult<(Vec<u8>, String)> {
+    let row: Option<(Option<Vec<u8>>, String)> =
+        sqlx::query_as("SELECT photo, photo_type FROM contacts WHERE id = $1 AND owner = $2")
+            .bind(id)
+            .bind(owner)
+            .fetch_optional(db)
+            .await?;
+    match row {
+        Some((Some(b), t)) if !t.is_empty() => Ok((b, t)),
+        _ => Err(AppError::NotFound),
+    }
 }
 
 fn unique_violation(e: sqlx::Error) -> AppError {
@@ -401,14 +631,26 @@ pub async fn collect_recipients(db: &PgPool, owner: &str, rcpts: &[(String, Stri
 }
 
 pub async fn is_contact(db: &PgPool, owner: &str, email: &str) -> AppResult<bool> {
-    let r: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM contacts WHERE owner = $1 AND lower(email) = lower($2) AND saved",
+    Ok(saved_contact(db, owner, email).await?.is_some())
+}
+
+/// The saved contact with this address (main or other): its id, and whether it has a photo.
+pub async fn saved_contact(
+    db: &PgPool,
+    owner: &str,
+    email: &str,
+) -> AppResult<Option<(i64, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, photo IS NOT NULL FROM contacts
+         WHERE owner = $1 AND saved
+           AND (lower(email) = lower($2)
+                OR EXISTS (SELECT 1 FROM unnest(more_emails) e WHERE lower(e) = lower($2)))
+         ORDER BY lower(email) = lower($2) DESC LIMIT 1",
     )
     .bind(owner)
     .bind(email)
     .fetch_optional(db)
-    .await?;
-    Ok(r.is_some())
+    .await?)
 }
 
 // ---- Contact groups -----------------------------------------------------------------------
@@ -591,6 +833,96 @@ pub async fn recipients(db: &PgPool, owner: &str, q: &str) -> AppResult<Vec<Sugg
             }),
     );
     Ok(out)
+}
+
+/// Puts a saved contact into the named groups, creating the missing ones (up to the
+/// group limit). Used by imports.
+pub async fn add_to_groups(
+    db: &PgPool,
+    owner: &str,
+    contact: i64,
+    names: &[String],
+) -> AppResult<()> {
+    for name in names.iter().take(20) {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 {
+            continue;
+        }
+        let existing: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM contact_groups WHERE owner = $1 AND lower(name) = lower($2)",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(db)
+        .await?;
+        let id = match existing {
+            Some((id,)) => id,
+            None => {
+                let (n,): (i64,) =
+                    sqlx::query_as("SELECT count(*) FROM contact_groups WHERE owner = $1")
+                        .bind(owner)
+                        .fetch_one(db)
+                        .await?;
+                if n >= MAX_GROUPS {
+                    continue;
+                }
+                let (id,): (i64,) = sqlx::query_as(
+                    "INSERT INTO contact_groups (owner, name) VALUES ($1, $2)
+                     ON CONFLICT (owner, lower(name)) DO UPDATE SET name = contact_groups.name
+                     RETURNING id",
+                )
+                .bind(owner)
+                .bind(name)
+                .fetch_one(db)
+                .await?;
+                id
+            }
+        };
+        sqlx::query(
+            "INSERT INTO contact_group_members (group_id, contact_id)
+             SELECT $1, c.id FROM contacts c WHERE c.id = $2 AND c.owner = $3 AND c.saved
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(contact)
+        .bind(owner)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// For an export: each contact's group names and photo.
+pub async fn export_extras(
+    db: &PgPool,
+    owner: &str,
+) -> AppResult<(
+    std::collections::HashMap<i64, Vec<String>>,
+    std::collections::HashMap<i64, (Vec<u8>, String)>,
+)> {
+    let groups: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT m.contact_id, g.name FROM contact_group_members m
+         JOIN contact_groups g ON g.id = m.group_id
+         WHERE g.owner = $1 ORDER BY lower(g.name)",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    let photos: Vec<(i64, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT id, photo, photo_type FROM contacts
+         WHERE owner = $1 AND saved AND photo IS NOT NULL AND photo_type <> ''",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    let mut g = std::collections::HashMap::<i64, Vec<String>>::new();
+    for (id, name) in groups {
+        g.entry(id).or_default().push(name);
+    }
+    Ok((
+        g,
+        photos.into_iter().map(|(id, b, t)| (id, (b, t))).collect(),
+    ))
 }
 
 // ---- Saved replies ------------------------------------------------------------------------

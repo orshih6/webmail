@@ -92,11 +92,53 @@ export function focus() {
 		oninput?.();
 	}
 
+	/** Runs a formatting command on the selection, put back first if a menu, colour picker
+	 *  or select took focus. Colours and fonts are written as CSS (`<span style>`), not `<font>`. */
 	function cmd(command: string, value?: string) {
-		el?.focus();
+		if (!el) return;
+		el.focus();
+		const sel = getSelection();
+		if (caret && el.contains(caret.startContainer) && !(sel?.rangeCount && el.contains(sel.anchorNode))) {
+			sel?.removeAllRanges();
+			sel?.addRange(caret);
+		}
+		// CSS only where HTML has no tag of its own (colour, highlight, font, size): bold,
+		// italic, lists and alignment stay plain tags that every mail client understands.
+		const css = ['foreColor', 'hiliteColor', 'fontName', 'fontSize'].includes(command);
+		document.execCommand('styleWithCSS', false, String(css));
 		document.execCommand(command, false, value);
+		keepCaret();
 		sync();
 	}
+
+	const FONTS: [string, string][] = [
+		['', 'Font'],
+		['Arial, Helvetica, sans-serif', 'Sans serif'],
+		['Georgia, "Times New Roman", serif', 'Serif'],
+		['"Courier New", Courier, monospace', 'Monospace'],
+		['Verdana, Geneva, sans-serif', 'Verdana'],
+		['Tahoma, Geneva, sans-serif', 'Tahoma'],
+		['"Trebuchet MS", sans-serif', 'Trebuchet']
+	];
+	/** execCommand's 1–7 scale: 2 small … 6 huge. */
+	const SIZES: [string, string][] = [
+		['', 'Size'],
+		['2', 'Small'],
+		['3', 'Normal'],
+		['4', 'Large'],
+		['5', 'Larger'],
+		['6', 'Huge']
+	];
+
+	function table(rows: number, cols: number) {
+		const cell = '<td style="border:1px solid #c8ccd4;padding:4px 8px;min-width:40px">&nbsp;</td>';
+		const tr = `<tr>${cell.repeat(cols)}</tr>`;
+		cmd(
+			'insertHTML',
+			`<table style="border-collapse:collapse;margin:6px 0">${tr.repeat(rows)}</table><p><br></p>`
+		);
+	}
+	let tableOpen = $state(false);
 
 	function link() {
 		const url = prompt('Link address (https://…)');
@@ -165,6 +207,13 @@ export function focus() {
 		{ icon: 'listOrdered', title: 'Numbered list', run: () => cmd('insertOrderedList') },
 		{ icon: 'quote', title: 'Quote', run: () => cmd('formatBlock', 'blockquote') },
 		{ icon: 'link', title: 'Link (⌘K)', run: link },
+		{ icon: 'unlink', title: 'Remove link', run: () => cmd('unlink') },
+		{ icon: 'alignLeft', title: 'Align left', run: () => cmd('justifyLeft') },
+		{ icon: 'alignCenter', title: 'Align center', run: () => cmd('justifyCenter') },
+		{ icon: 'alignRight', title: 'Align right', run: () => cmd('justifyRight') },
+		{ icon: 'outdent', title: 'Decrease indent', run: () => cmd('outdent') },
+		{ icon: 'indent', title: 'Increase indent', run: () => cmd('indent') },
+		{ icon: 'hr', title: 'Horizontal line', run: () => cmd('insertHorizontalRule') },
 		{ icon: 'eraser', title: 'Clear formatting', run: () => cmd('removeFormat') }
 	];
 </script>
@@ -176,6 +225,65 @@ export function focus() {
 				><Icon name={t.icon} size={16} /></button
 			>
 		{/each}
+		<span class="sep"></span>
+		<select
+			class="pick"
+			aria-label="Font"
+			onmousedown={keepCaret}
+			onchange={(e) => {
+				if (e.currentTarget.value) cmd('fontName', e.currentTarget.value);
+				e.currentTarget.value = '';
+			}}
+		>
+			{#each FONTS as [v, label] (label)}<option value={v} style:font-family={v || undefined}>{label}</option>{/each}
+		</select>
+		<select
+			class="pick"
+			aria-label="Text size"
+			onmousedown={keepCaret}
+			onchange={(e) => {
+				if (e.currentTarget.value) cmd('fontSize', e.currentTarget.value);
+				e.currentTarget.value = '';
+			}}
+		>
+			{#each SIZES as [v, label] (label)}<option value={v}>{label}</option>{/each}
+		</select>
+		<label class="img" title="Text colour" aria-label="Text colour">
+			<Icon name="textColor" size={16} />
+			<input type="color" class="sr-only" value="#c92a2a" onchange={(e) => cmd('foreColor', e.currentTarget.value)} />
+		</label>
+		<label class="img" title="Highlight" aria-label="Highlight colour">
+			<Icon name="highlight" size={16} />
+			<input type="color" class="sr-only" value="#fff3a3" onchange={(e) => cmd('hiliteColor', e.currentTarget.value)} />
+		</label>
+		<span class="table-pick">
+			<button
+				type="button"
+				title="Table"
+				aria-label="Insert table"
+				aria-expanded={tableOpen}
+				onmousedown={(e) => {
+					e.preventDefault();
+					keepCaret();
+				}}
+				onclick={() => (tableOpen = !tableOpen)}><Icon name="table" size={16} /></button
+			>
+			{#if tableOpen}
+				<span class="sizes" role="menu">
+					{#each [[2, 2], [2, 3], [3, 3], [4, 4]] as [r, c] (`${r}x${c}`)}
+						<button
+							type="button"
+							role="menuitem"
+							onmousedown={(e) => e.preventDefault()}
+							onclick={() => {
+								tableOpen = false;
+								table(r, c);
+							}}>{r} × {c}</button
+						>
+					{/each}
+				</span>
+			{/if}
+		</span>
 		<label class="img" title="Insert image">
 			<Icon name="image" size={16} />
 			<input
@@ -245,6 +353,44 @@ export function focus() {
 		background: var(--bg-hover);
 		color: var(--text);
 	}
+	.sep {
+		width: 1px;
+		height: 20px;
+		margin: 0 4px;
+		background: var(--border);
+	}
+	.pick {
+		height: 30px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: 6px;
+		background-color: transparent;
+		color: var(--text-soft);
+		font-size: 13px;
+	}
+	.pick:hover {
+		background-color: var(--bg-hover);
+	}
+	.table-pick {
+		position: relative;
+	}
+	.sizes {
+		position: absolute;
+		top: 100%;
+		left: 0;
+		z-index: 20;
+		display: flex;
+		flex-direction: column;
+		padding: 4px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg);
+		box-shadow: var(--shadow);
+	}
+	.sizes button {
+		justify-content: start;
+		white-space: nowrap;
+	}
 	.busy {
 		margin-left: 8px;
 		font-size: 12px;
@@ -264,6 +410,14 @@ export function focus() {
 		padding-left: 0.75em;
 		border-left: 3px solid var(--border);
 		color: var(--text-soft);
+	}
+	.area :global(table) {
+		border-collapse: collapse;
+	}
+	.area :global(td),
+	.area :global(th) {
+		border: 1px solid var(--border);
+		padding: 4px 8px;
 	}
 	.area :global(img) {
 		max-width: 100%;

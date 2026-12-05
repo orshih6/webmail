@@ -34,7 +34,7 @@ import {
 	toast
 } from '$lib/state.svelte';
 
-type Mode = 'new' | 'reply' | 'all' | 'forward' | 'attach' | 'draft';
+type Mode = 'new' | 'reply' | 'all' | 'list' | 'forward' | 'attach' | 'draft';
 // State, not constants: restoring a backed-up message can turn a new compose into a reply.
 let mode = $state((page.url.searchParams.get('mode') ?? 'new') as Mode);
 const srcFolder = page.url.searchParams.get('f');
@@ -51,6 +51,11 @@ let showCc = $state(false);
 let receipt = $state(false);
 /** 1 high, 3 normal, 5 low. */
 let priority = $state(3);
+/** Where the sent copy goes: null = Sent, "" = keep none, else a folder (Roundcube's
+ *  "Save sent message in"). Replies start in the original's folder if Settings says so. */
+let saveTo = $state<string | null>(null);
+const SENT = '__sent__'; // a select value meaning "the Sent folder"
+const saveTargets = $derived(app.folders.filter((f) => f.selectable && f.special !== 'drafts'));
 /** Forward as attachment: messages attached whole. */
 let attach = $state<{ ref: MessageRef; name: string }[]>([]);
 let responses = $state<Response[]>([]);
@@ -200,9 +205,10 @@ function toggleRich() {
 async function prefill(d: MessageDetail) {
 	const body = d.text ?? '';
 	const ids = [...d.references, ...(d.message_id ? [d.message_id] : [])];
-	if (mode === 'reply' || mode === 'all') {
+	if (mode === 'reply' || mode === 'all' || mode === 'list') {
 		const replyTo = d.reply_to.length ? d.reply_to : d.from ? [d.from] : [];
-		to = fullList(replyTo);
+		// Reply to list: the list's posting address (List-Post), not the person.
+		to = mode === 'list' && d.list_post ? d.list_post : fullList(replyTo);
 		if (mode === 'all') {
 			const seen = new Set(replyTo.map((a) => a.email.toLowerCase()));
 			const others = [...d.to, ...d.cc].filter((a) => notMe(a) && !seen.has(a.email.toLowerCase()));
@@ -210,6 +216,7 @@ async function prefill(d: MessageDetail) {
 			showCc = others.length > 0;
 		}
 		subject = prefix('Re:', d.subject);
+		if (app.prefs.reply_in_folder && source) saveTo = source.folder;
 		inReplyTo = d.message_id;
 		references = ids;
 		text = `\n\nOn ${longDate(d.date)}, ${display(d.from)} wrote:\n${quote(body)}\n`;
@@ -385,14 +392,15 @@ function request(): ComposeRequest {
 			keepSource && kept.length ? { source: keepSource, indices: kept.map((a) => a.index) } : null,
 		in_reply_to: inReplyTo,
 		references,
-		reply_of: (mode === 'reply' || mode === 'all') && source ? source : null,
+		reply_of: (mode === 'reply' || mode === 'all' || mode === 'list') && source ? source : null,
 		forward_of: (mode === 'forward' || mode === 'attach') && source ? source : null,
 		draft,
 		identity: identityId ? Number(identityId) : null,
 		receipt,
 		send_at: null,
 		priority: priority === 3 ? null : priority,
-		attach_messages: attach.map((a) => a.ref)
+		attach_messages: attach.map((a) => a.ref),
+		save_to: saveTo
 	};
 }
 
@@ -416,7 +424,8 @@ const SNAP_KEYS = [
 	'identityId',
 	'receipt',
 	'priority',
-	'attach'
+	'attach',
+	'saveTo'
 ] as const;
 
 function snapshot(): Snapshot {
@@ -439,7 +448,8 @@ function snapshot(): Snapshot {
 		identityId,
 		receipt,
 		priority,
-		attach
+		attach,
+		saveTo
 	}) as Snapshot;
 }
 
@@ -464,6 +474,7 @@ function applySnapshot(s: Snapshot) {
 	receipt = v.receipt;
 	priority = v.priority;
 	attach = v.attach;
+	saveTo = v.saveTo ?? null;
 	dirty = true;
 }
 
@@ -789,6 +800,7 @@ const title = $derived(
 		new: 'New message',
 		reply: 'Reply',
 		all: 'Reply all',
+		list: 'Reply to list',
 		forward: 'Forward',
 		attach: 'Forward as attachment',
 		draft: 'Draft'
@@ -974,6 +986,20 @@ const title = $derived(
 				<option value={1}>High priority</option>
 				<option value={5}>Low priority</option>
 			</select>
+			<select
+				class="prio save-to"
+				aria-label="Save a copy in"
+				title="Where the sent copy is kept"
+				value={saveTo === null ? SENT : saveTo}
+				onchange={(e) => {
+					const v = e.currentTarget.value;
+					saveTo = v === SENT ? null : v;
+				}}
+			>
+				<option value={SENT}>Copy in Sent</option>
+				{#each saveTargets.filter((f) => f.special !== 'sent') as f (f.path)}<option value={f.path}>Copy in {f.name}</option>{/each}
+				<option value="">Don’t keep a copy</option>
+			</select>
 			<label class="opt" title="Ask the recipient to confirm they opened it">
 				<input type="checkbox" bind:checked={receipt} /> Read receipt
 			</label>
@@ -1129,6 +1155,7 @@ const title = $derived(
 	}
 	.actions {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
 		padding: 12px 18px;
@@ -1216,10 +1243,12 @@ const title = $derived(
 	}
 	.hint {
 		margin-left: auto;
+		white-space: nowrap;
 		font-size: 12px;
 		color: var(--text-faint);
 	}
-	@media (max-width: 760px) {
+	/* Not enough room next to every option: the shortcut is in the ? list anyway. */
+	@media (max-width: 1280px) {
 		.hint {
 			display: none;
 		}

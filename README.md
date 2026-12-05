@@ -37,7 +37,9 @@ It has no user database of its own — people sign in with their mail account.
   move, copy, forward, mark read, star, delete) and an automatic reply with dates, over
   ManageSieve. Stored in Roundcube's format, so filters made in either client are the
   same filters; rules written by other programs are kept untouched.
-- **Writing** — plain text or rich text (formatting, links, pasted images sent inline),
+- **Writing** — plain text or rich text (fonts, sizes, colours, highlight, alignment,
+  indents, tables, lines, links, pasted images sent inline), **reply to list**, choose the
+  folder the sent copy goes to (or keep none; replies can stay next to the original),
   **undo send**, a "forgot the attachment?" check, **templates**, formatted signatures,
   **send later** (the server sends it even with the app closed), **saved
   replies**, read receipts, priority, forward inline or **as attachment**, redirect,
@@ -49,7 +51,9 @@ It has no user database of its own — people sign in with their mail account.
 - **Reading** — view source, download `.eml`, print, image attachment previews, long
   quotes folded, **download all attachments** as a zip, **calendar invitations** shown
   as an event with Yes / Maybe / No (iMIP replies) and Add to calendar, read-receipt
-  requests answered or declined once, **snooze** (back in Inbox, unread, at the time you
+  requests answered or declined once (or answered automatically, as you choose: always,
+  only to your contacts, never), a contact card attached to a message added with one click,
+  the sender's contact photo, **snooze** (back in Inbox, unread, at the time you
   pick), one-click **unsubscribe** from mailing lists, PDFs open in the browser's viewer.
 - **Tidy inbox** — **block a sender** and **mute a conversation** (server-side filters, so
   they work with the app closed), storage page with folder sizes and the largest messages,
@@ -60,7 +64,9 @@ It has no user database of its own — people sign in with their mail account.
 - **Account** — change your password (with `PASSWORD_API_URL`), sign out after inactivity.
 - **Built for real use** — fast on 20,000-message folders (~12 ms per page), opened
   messages cached and the next one preloaded so `j`/`k` feel instant, a calm
-  "reconnecting" banner when the mail server is slow or down, sign back in over the page
+  "reconnecting" banner when the mail server is slow or down, Junk / Not junk moves that
+  train the mail server's spam filter when it learns from them (e.g. Rspamd's
+  `RSPAMD_LEARN` in docker-mailserver), sign back in over the page
   when a session expires without losing what you were writing.
 - **Accessible** — keyboard-first (`j`/`k`, `r`, `#`, `/`… see Settings → About), screen
   reader labels and announcements, WCAG 2.1 AA contrast in light and dark themes,
@@ -70,8 +76,14 @@ It has no user database of its own — people sign in with their mail account.
   on iPhone, Share → Add to Home Screen) with a Compose shortcut and the unread count on
   its icon.
 - **Reading and writing preferences** — mark messages read at once, after a few seconds or
-  never; the browser's own spell checker, in the language you choose. Contacts keep phone,
-  organization, job title and notes (in and out of vCards).
+  never; the browser's own spell checker, in the language you choose.
+- **Address book** — several addresses and phone numbers per person, nickname,
+  organization and department, job title, postal address, website, birthday, notes and a
+  photo; import vCard or CSV (Gmail, Outlook) with their groups, export vCard.
+
+<p align="center">
+  <img src="docs/screenshots/contacts.png" alt="Address book with a contact's details" width="760">
+</p>
 
 <p align="center">
   <img src="docs/screenshots/compose-dark.png" alt="Rich-text compose in the dark theme" width="600">

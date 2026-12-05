@@ -122,6 +122,10 @@ pub fn detail(
             invite: None,
             priority: 3,
             unsubscribe: None,
+            list_post: None,
+            cards: vec![],
+            sender_is_contact: false,
+            sender_photo: None,
         };
     };
 
@@ -133,6 +137,7 @@ pub fn detail(
 
     let mut inline_cids: HashMap<String, String> = HashMap::new();
     let mut attachments = Vec::new();
+    let mut cards = Vec::new();
     for (i, p) in m.attachments().enumerate() {
         let ct = content_type(p);
         let cid = p.content_id().map(|c| {
@@ -155,9 +160,23 @@ pub fn detail(
                 continue;
             }
         }
+        let name = filename(p, i);
+        // A contact card: show who is in it, so the reader can offer to import them.
+        if is_vcard(&ct, &name) && part_bytes(p).len() <= 1024 * 1024 && cards.len() < 20 {
+            for c in crate::vcard::parse_vcards(&String::from_utf8_lossy(part_bytes(p)))
+                .into_iter()
+                .take(20)
+            {
+                cards.push(crate::types::CardPreview {
+                    index: i as u32,
+                    name: c.name,
+                    email: c.emails.first().cloned().unwrap_or_default(),
+                });
+            }
+        }
         attachments.push(Attachment {
             index: i as u32,
-            filename: filename(p, i),
+            filename: name,
             content_type: ct,
             size: part_bytes(p).len() as u32,
         });
@@ -193,7 +212,52 @@ pub fn detail(
         invite: calendar(&m).and_then(|c| ical::parse(&c)).map(|p| p.invite),
         priority: priority(&m),
         unsubscribe: unsubscribe(&m),
+        list_post: list_post(&m),
+        cards,
+        sender_is_contact: false,
+        sender_photo: None,
     }
+}
+
+/// A vCard attachment, by type or by name.
+pub fn is_vcard(content_type: &str, filename: &str) -> bool {
+    matches!(
+        content_type,
+        "text/vcard" | "text/x-vcard" | "text/directory"
+    ) || filename.to_ascii_lowercase().ends_with(".vcf")
+}
+
+/// RFC 2369 List-Post: `<mailto:list@example.org>` (maybe `?subject=…`); `NO` when the
+/// list takes no posts. Only a plain address comes back.
+pub fn list_post(m: &Message) -> Option<String> {
+    let v = m.header_raw("List-Post")?;
+    let start = v.find("<mailto:")? + "<mailto:".len();
+    let rest = &v[start..];
+    let addr = rest[..rest.find('>')?].split('?').next()?.trim();
+    let addr = percent_decode(addr);
+    (addr.contains('@') && !addr.contains([' ', ',', '<', '>', '"']) && addr.len() <= 254)
+        .then_some(addr)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(n) = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(n);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 1 (highest) … 5 (lowest), 3 normal: X-Priority ("1 (Highest)"), else Importance / Priority.
@@ -582,6 +646,30 @@ Content-Transfer-Encoding: base64\r\n\
 \r\n\
 JVBERi0xLjQ=\r\n\
 --outer--\r\n";
+
+    #[test]
+    fn list_post_address() {
+        let parse = |h: &str| {
+            let raw = format!("{h}\r\nSubject: x\r\n\r\nbody\r\n");
+            list_post(
+                &mail_parser::MessageParser::default()
+                    .parse(raw.as_bytes())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            parse("List-Post: <mailto:devs@lists.example.org>").as_deref(),
+            Some("devs@lists.example.org")
+        );
+        assert_eq!(
+            parse("List-Post: <mailto:a%2Bb@x.org?subject=hi>, <https://x.org/post>").as_deref(),
+            Some("a+b@x.org")
+        );
+        assert_eq!(parse("List-Post: NO"), None);
+        assert_eq!(parse("List-Post: <https://x.org/post>"), None);
+        assert_eq!(parse("List-Post: <mailto:%E2%9C%93é>"), None);
+        assert_eq!(parse("From: a@b.c"), None);
+    }
 
     #[test]
     fn parses_headers_bodies_and_attachments() {

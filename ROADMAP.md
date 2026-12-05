@@ -41,6 +41,10 @@ issue first for anything large.
 - Undo send, unsubscribe, filter from a message, forward as attachment, redirect, priority,
   PDF preview, search operators and form, labels, folder visibility, import / export
   (mail and vCard), change password, auto sign-out.
+- Roundcube parity: editor formatting (fonts, sizes, colours, alignment, tables), reply to
+  list, import an attached vCard, fuller contacts (more addresses and phones, address,
+  website, birthday, photo, CSV import with groups), automatic read receipts, choose where
+  the sent copy goes, spam filter training through Junk moves (server side).
 - Phones: swipe to archive / mark read, pull to refresh, installable app polish (install
   button, shortcuts, icon badge, safe areas). Mark-as-read delay, spell-check language,
   contact phone / organization / title / notes.

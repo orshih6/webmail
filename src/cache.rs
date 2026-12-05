@@ -172,6 +172,10 @@ mod tests {
             invite: None,
             priority: 3,
             unsubscribe: None,
+            list_post: None,
+            cards: vec![],
+            sender_is_contact: false,
+            sender_photo: None,
         })
     }
 

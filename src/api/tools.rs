@@ -605,20 +605,14 @@ pub async fn import_messages(
     Ok(Json(ImportResult { imported, skipped }))
 }
 
-// ---- Contacts: vCard ----------------------------------------------------------------------
-
-fn vcard_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace(',', "\\,")
-        .replace(';', "\\;")
-        .replace('\n', "\\n")
-}
+// ---- Contacts: vCard and CSV ----------------------------------------------------------------
 
 #[derive(Deserialize)]
 pub struct VcardQuery {
     group: Option<i64>,
 }
 
+/// vCard 3.0 of the address book (or one group), with groups as CATEGORIES and photos.
 pub async fn contacts_export(
     State(st): State<AppState>,
     auth: Auth,
@@ -635,182 +629,167 @@ pub async fn contacts_export(
         contacts.retain(|c| group.members.contains(&c.id));
         name = format!("{}.vcf", safe_name(&group.name, "group"));
     }
+    let (groups, photos) = crate::settings::export_extras(&st.db, &auth.email).await?;
     let mut out = String::new();
     for c in contacts {
-        let fn_ = if c.name.is_empty() {
-            c.email.clone()
-        } else {
-            c.name.clone()
-        };
-        out.push_str(&format!(
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:{}\r\nN:;{};;;\r\nEMAIL;TYPE=INTERNET:{}\r\n",
-            vcard_escape(&fn_),
-            vcard_escape(&c.name),
-            c.email
-        ));
-        for (prop, v) in [
-            ("TEL", &c.phone),
-            ("ORG", &c.organization),
-            ("TITLE", &c.title),
-            ("NOTE", &c.notes),
-        ] {
-            if !v.is_empty() {
-                out.push_str(&format!("{prop}:{}\r\n", vcard_escape(v)));
-            }
-        }
-        out.push_str("END:VCARD\r\n");
+        let g = groups.get(&c.id).map(Vec::as_slice).unwrap_or(&[]);
+        let p = photos.get(&c.id).map(|(b, t)| (b.as_slice(), t.as_str()));
+        out.push_str(&crate::vcard::write_vcard(&c, g, p));
     }
     download("text/vcard; charset=utf-8", &name, Body::from(out))
 }
 
-/// One card from a vCard file: FN (else N), every EMAIL, and the first TEL, ORG, TITLE
-/// and NOTE.
-#[derive(Debug, Default, PartialEq)]
-pub struct Card {
-    pub name: String,
-    pub emails: Vec<String>,
-    pub phone: String,
-    pub organization: String,
-    pub title: String,
-    pub notes: String,
+/// Saves one card: the first address is the main one. Its photo comes along, and its
+/// groups when `with_groups`.
+async fn save_card(
+    st: &AppState,
+    owner: &str,
+    card: &crate::vcard::Card,
+    with_groups: bool,
+) -> AppResult<()> {
+    let Some((email, more)) = card.emails.split_first() else {
+        return Err(AppError::BadRequest("no address".into()));
+    };
+    let input = crate::types::ContactInput {
+        id: None,
+        name: card.name.clone(),
+        email: email.clone(),
+        emails: more.to_vec(),
+        phones: card.phones.clone(),
+        nickname: card.nickname.clone(),
+        organization: card.organization.clone(),
+        department: card.department.clone(),
+        title: card.title.clone(),
+        address: card.address.clone(),
+        website: card.website.clone(),
+        birthday: card.birthday.clone(),
+        notes: card.notes.clone(),
+    };
+    let saved = crate::settings::save_contact(&st.db, owner, &input).await?;
+    if let Some(photo) = &card.photo {
+        // A photo the checks refuse is dropped; the contact itself is kept.
+        let _ = crate::settings::set_photo(&st.db, owner, saved.id, Some(photo)).await;
+    }
+    if with_groups && !card.groups.is_empty() {
+        crate::settings::add_to_groups(&st.db, owner, saved.id, &card.groups).await?;
+    }
+    Ok(())
 }
 
-/// Cards with at least one address, from vCard text (2.1, 3.0, 4.0).
-pub fn parse_vcards(text: &str) -> Vec<Card> {
-    let mut lines: Vec<String> = Vec::new();
-    for l in text.replace("\r\n", "\n").split('\n') {
-        if let Some(rest) = l.strip_prefix([' ', '\t'])
-            && let Some(last) = lines.last_mut()
-        {
-            last.push_str(rest);
-        } else {
-            lines.push(l.to_owned());
+async fn save_cards(
+    st: &AppState,
+    owner: &str,
+    cards: &[crate::vcard::Card],
+    with_groups: bool,
+) -> AppResult<ImportResult> {
+    let (mut imported, mut skipped) = (0, 0);
+    for card in cards.iter().take(5000) {
+        match save_card(st, owner, card, with_groups).await {
+            Ok(()) => imported += 1,
+            Err(AppError::BadRequest(_)) => skipped += 1,
+            Err(e) => return Err(e),
         }
     }
-    let unescape = |v: &str| {
-        v.replace("\\,", ",")
-            .replace("\\;", ";")
-            .replace("\\n", " ")
-            .replace("\\\\", "\\")
-    };
-    // Notes keep their line breaks.
-    let unescape_note = |v: &str| {
-        v.replace("\\n", "\n")
-            .replace("\\N", "\n")
-            .replace("\\,", ",")
-            .replace("\\;", ";")
-            .replace("\\\\", "\\")
-    };
-    let first = |slot: &mut String, v: String| {
-        if slot.is_empty() {
-            *slot = v.chars().take(5000).collect();
-        }
-    };
-    let mut out = Vec::new();
-    let (mut name, mut n, mut card) = (String::new(), String::new(), Card::default());
-    for l in lines {
-        let Some((head, value)) = l.split_once(':') else {
-            continue;
-        };
-        let prop = head.split(';').next().unwrap_or("").to_ascii_uppercase();
-        let prop = prop.rsplit('.').next().unwrap_or(&prop).to_owned(); // item1.EMAIL
-        match prop.as_str() {
-            "BEGIN" => (name, n, card) = (String::new(), String::new(), Card::default()),
-            "FN" => name = unescape(value.trim()),
-            "N" => {
-                let parts: Vec<&str> = value.split(';').collect();
-                n = [parts.get(1), parts.first()]
-                    .into_iter()
-                    .flatten()
-                    .map(|p| unescape(p.trim()))
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-            }
-            "EMAIL" => {
-                let e = value.trim().trim_start_matches("mailto:").to_owned();
-                if !e.is_empty() {
-                    card.emails.push(e);
-                }
-            }
-            "TEL" => first(
-                &mut card.phone,
-                unescape(value.trim().trim_start_matches("tel:"))
-                    .chars()
-                    .take(64)
-                    .collect(),
-            ),
-            // ORG is "Company;Department": keep both, readable.
-            "ORG" => first(
-                &mut card.organization,
-                value
-                    .split(';')
-                    .map(|p| unescape(p.trim()))
-                    .filter(|p| !p.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    .chars()
-                    .take(200)
-                    .collect(),
-            ),
-            "TITLE" => first(
-                &mut card.title,
-                unescape(value.trim()).chars().take(200).collect(),
-            ),
-            "NOTE" => first(&mut card.notes, unescape_note(value.trim())),
-            "END" if !card.emails.is_empty() => {
-                card.name = if name.is_empty() {
-                    n.clone()
-                } else {
-                    name.clone()
-                };
-                out.push(std::mem::take(&mut card));
-            }
-            _ => {}
-        }
-    }
-    out
+    Ok(ImportResult { imported, skipped })
 }
 
+/// Import from vCard (.vcf) or CSV (Gmail, Outlook, or any file with a header row naming
+/// its columns). Form fields: `file` (one or more), `groups` = "1" to bring group
+/// assignments along (missing groups are created).
 pub async fn contacts_import(
     State(st): State<AppState>,
     auth: Auth,
     mut form: Multipart,
 ) -> AppResult<Json<ImportResult>> {
-    let mut text = String::new();
+    let mut cards = Vec::new();
+    let mut with_groups = false;
     while let Some(field) = form
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?
     {
-        if field.name() == Some("file") {
-            let data = field
-                .bytes()
-                .await
-                .map_err(|_| AppError::BadRequest("file too large".into()))?;
-            text.push_str(&String::from_utf8_lossy(&data));
-        }
-    }
-    let (mut imported, mut skipped) = (0, 0);
-    for card in parse_vcards(&text).into_iter().take(5000) {
-        for email in &card.emails {
-            let input = crate::types::ContactInput {
-                id: None,
-                name: card.name.clone(),
-                email: email.clone(),
-                phone: card.phone.clone(),
-                organization: card.organization.clone(),
-                title: card.title.clone(),
-                notes: card.notes.clone(),
-            };
-            match crate::settings::save_contact(&st.db, &auth.email, &input).await {
-                Ok(_) => imported += 1,
-                Err(AppError::BadRequest(_)) => skipped += 1,
-                Err(e) => return Err(e),
+        match field.name() {
+            Some("groups") => with_groups = field.text().await.unwrap_or_default() == "1",
+            Some("file") => {
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|_| AppError::BadRequest("file too large".into()))?;
+                let text = String::from_utf8_lossy(&data);
+                if text.to_ascii_uppercase().contains("BEGIN:VCARD") {
+                    cards.extend(crate::vcard::parse_vcards(&text));
+                } else {
+                    cards.extend(crate::vcard::parse_csv(&text));
+                }
             }
+            _ => {}
         }
     }
-    Ok(Json(ImportResult { imported, skipped }))
+    Ok(Json(
+        save_cards(&st, &auth.email, &cards, with_groups).await?,
+    ))
+}
+
+/// "Import contact" on a message with a vCard attached (Roundcube's vcard_attachments).
+pub async fn contacts_import_attachment(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(r): Json<crate::types::AttachmentRef>,
+) -> AppResult<Json<ImportResult>> {
+    let mut c = st.pool.get(&auth).await?;
+    ops::select(c.s(), &r.folder).await?;
+    let (raw, _) = ops::raw(c.s(), r.uid, true).await?;
+    c.release();
+    let a = tokio::task::spawn_blocking(move || mime::attachment(&raw, r.index))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?
+        .ok_or(AppError::NotFound)?;
+    if !mime::is_vcard(&a.content_type, &a.filename) {
+        return Err(AppError::BadRequest(
+            "that attachment is not a contact card".into(),
+        ));
+    }
+    let cards = crate::vcard::parse_vcards(&String::from_utf8_lossy(&a.data));
+    Ok(Json(save_cards(&st, &auth.email, &cards, false).await?))
+}
+
+/// A contact's photo. Served like attachment bytes: never as a page, own type only.
+pub async fn contact_photo(
+    State(st): State<AppState>,
+    auth: Auth,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> AppResult<Response> {
+    let (bytes, kind) = crate::settings::photo(&st.db, &auth.email, id).await?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, kind)
+        .header(header::CACHE_CONTROL, "private, max-age=300")
+        .header("x-content-type-options", "nosniff")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'; frame-ancestors 'none'",
+        )
+        .body(Body::from(bytes))
+        .map_err(|e| anyhow::anyhow!(e).into())
+}
+
+/// Sets a contact's photo: the request body is the image (PNG, JPEG, GIF or WebP, ≤ 256 KB).
+pub async fn contact_photo_set(
+    State(st): State<AppState>,
+    auth: Auth,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    body: axum::body::Bytes,
+) -> AppResult<StatusCode> {
+    crate::settings::set_photo(&st.db, &auth.email, id, Some(&body)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn contact_photo_delete(
+    State(st): State<AppState>,
+    auth: Auth,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> AppResult<StatusCode> {
+    crate::settings::set_photo(&st.db, &auth.email, id, None).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- Change password ----------------------------------------------------------------------
@@ -963,30 +942,6 @@ mod tests {
         assert!(
             first.contains("\nFrom here\n") && first.contains("\n>From there\n"),
             "{first}"
-        );
-    }
-
-    #[test]
-    fn vcards() {
-        let v = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Gina G\\, PhD\r\nEMAIL;TYPE=work:gina@x.test\r\nitem1.EMAIL:g2@x.test\r\nTEL;TYPE=cell:+976 9911 2233\r\nTEL:second\r\nORG:Acme\\, Inc.;Sales\r\nTITLE:Lead\r\nNOTE:met in UB\\nlikes tea\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nN:Smith;Hal\r\nEMAIL;INTERNET:hal@x.test\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:No mail\r\nEND:VCARD\r\n";
-        let p = parse_vcards(v);
-        assert_eq!(
-            p,
-            vec![
-                Card {
-                    name: "Gina G, PhD".into(),
-                    emails: vec!["gina@x.test".into(), "g2@x.test".into()],
-                    phone: "+976 9911 2233".into(),
-                    organization: "Acme, Inc., Sales".into(),
-                    title: "Lead".into(),
-                    notes: "met in UB\nlikes tea".into(),
-                },
-                Card {
-                    name: "Hal Smith".into(),
-                    emails: vec!["hal@x.test".into()],
-                    ..Card::default()
-                },
-            ]
         );
     }
 }

@@ -244,6 +244,7 @@ async fn schedule_send(
             stored: &out.stored,
             reply_of: req.reply_of.as_ref().map(Into::into),
             forward_of: req.forward_of.as_ref().map(Into::into),
+            save_to: req.save_to.clone(),
         },
     )
     .await?;
@@ -294,8 +295,10 @@ async fn after_send(
 ) -> AppResult<()> {
     let mut c = st.pool.get(auth).await?;
     let sp = ops::specials(c.s()).await?;
-    if let Some(sent) = sp.get(Special::Sent) {
-        ops::append(c.s(), sent, "(\\Seen)", stored).await?;
+    if let Some(folder) =
+        crate::compose::sent_copy_folder(req.save_to.as_deref(), sp.get(Special::Sent))
+    {
+        ops::append(c.s(), &folder, "(\\Seen)", stored).await?;
     }
     for (r, flag) in [
         (&req.reply_of, "\\Answered"),

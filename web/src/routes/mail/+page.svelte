@@ -114,14 +114,22 @@ const sortItems = $derived.by<MenuItem[]>(() => {
 /** First load of a view shows skeletons (`loading`); a refresh of rows already on screen
  *  shows only the thin progress line (`refreshing`). */
 let refreshing = $state(false);
+/** Messages this tab just moved or deleted (folder + uid). A list request that was already
+ *  on its way may still answer with them; they are dropped from it. A UID is never reused
+ *  in its folder, so remembering them is always safe. */
+const gone = new Set<string>();
 async function load(key: string, showSpinner: boolean) {
 	if (showSpinner) loading = true;
 	else refreshing = true;
+	const f = folder;
 	try {
 		const res = await api<MessagePage>(
 			'GET',
 			`/messages?${qs({ folder, q: query, filter, page: pageNo, page_size: app.prefs.page_size, sort: sortKey, order: sortOrder })}`
 		);
+		const kept = res.messages.filter((m) => !gone.has(`${f}\n${m.uid}`));
+		res.total -= res.messages.length - kept.length;
+		res.messages = kept;
 		cache.set(key, res);
 		// A plain copy of the current key: this may resolve after the page is gone.
 		if (key === shownKey) list = res;
@@ -269,6 +277,8 @@ async function remove(
 	const n = uids.length === 1 ? 'this message' : `these ${uids.length} messages`;
 	if (permanent && !confirm(`Permanently delete ${n}? This cannot be undone.`)) return;
 	const snapshot = list?.messages ?? [];
+	const from = folder;
+	if (!allMode) for (const u of uids) gone.add(`${from}\n${u}`);
 	const nextOpen = allMode ? null : (neighbour(1, uids) ?? neighbour(-1, uids));
 	if (list && !allMode) {
 		list.messages = list.messages.filter((m) => !uids.includes(m.uid));
@@ -306,6 +316,7 @@ async function remove(
 		// A snooze is undone by unsnoozing, so it doesn't come back later as well.
 		undoToast(text, folder, result, kind === 'snooze' ? undoSnooze : undoMove);
 	} catch (e) {
+		for (const u of uids) gone.delete(`${from}\n${u}`);
 		if (list && !allMode) {
 			list.messages = snapshot;
 			list.total += uids.length;
@@ -390,8 +401,16 @@ function open(m: MessageSummary) {
 	nav({ m: m.uid });
 }
 
+/** The open message's mailing list posting address, for "Reply to list". */
+let listPost = $state<string | null>(null);
+$effect(() => {
+	void openUid;
+	listPost = null;
+});
+
 /** Called when the message is shown, and again once it is marked read. */
 function onloaded(d: MessageDetail) {
+	if (d.uid === openUid) listPost = d.list_post;
 	if (!d.flags.seen) return;
 	const row = list?.messages.find((m) => m.uid === d.uid);
 	if (row && !row.flags.seen) {
@@ -607,7 +626,7 @@ function advancedSearch(e: SubmitEvent) {
 
 const exportUrl = $derived(`/api/messages/export?${qs({ folder, uids: [...selected].join(',') })}`);
 
-function respond(mode: 'reply' | 'all' | 'forward' | 'attach') {
+function respond(mode: 'reply' | 'all' | 'list' | 'forward' | 'attach') {
 	if (openUid) goto(`/mail/compose?${qs({ mode, f: folder, m: openUid })}`);
 }
 
@@ -671,6 +690,7 @@ const readerPhoneItems = $derived<MenuItem[]>(
 	narrow && openRow
 		? [
 				{ label: 'Reply all (a)', run: () => respond('all') },
+				...(listPost ? [{ label: 'Reply to list (l)', run: () => respond('list') }] : []),
 				{ label: 'Forward (f)', run: () => respond('forward') },
 				{ label: 'Forward as attachment', run: () => respond('attach') },
 				{
@@ -801,6 +821,7 @@ function onkey(e: KeyboardEvent) {
 		'!': () => remove(inJunk ? 'notjunk' : 'junk'),
 		e: () => !inArchive && remove('archive'),
 		m: () => toggleMute(),
+		l: () => listPost && respond('list'),
 		'?': () => (help = true),
 		b: () => {
 			if (!brand.scheduling) return;
@@ -1153,6 +1174,7 @@ function onkey(e: KeyboardEvent) {
 				<Menu
 					label="More actions"
 					items={[
+						...(!narrow && listPost ? [{ label: `Reply to list (l)`, run: () => respond('list') }, 'separator' as const] : []),
 						...readerPhoneItems,
 						{ label: 'Print', run: () => window.open(messageUrl('print'), '_blank', 'noopener') },
 						{ label: 'View source', run: () => window.open(messageUrl('raw'), '_blank', 'noopener') },
