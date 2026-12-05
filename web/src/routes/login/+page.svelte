@@ -4,6 +4,7 @@ import { page } from '$app/state';
 import { api } from '$lib/api/client';
 import type { SessionInfo } from '$lib/api/types/SessionInfo';
 import Spinner from '$lib/components/Spinner.svelte';
+import { badge } from '$lib/pwa.svelte';
 import { app, brand, pageTitle } from '$lib/state.svelte';
 
 let email = $state('');
@@ -28,6 +29,8 @@ async function submit(e: SubmitEvent) {
 		busy = false;
 	}
 }
+// Signed out: no unread count on the app icon.
+$effect(() => badge(0));
 </script>
 
 <svelte:head><title>{pageTitle('Sign in')}</title></svelte:head>

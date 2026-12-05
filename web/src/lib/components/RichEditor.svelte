@@ -27,9 +27,14 @@ export function textToHtml(text: string): string {
 	let {
 		html = $bindable(''),
 		onimage,
-		oninput
+		oninput,
+		spellcheck = true,
+		lang
 	}: {
 		html: string;
+		/** The browser's own spell checker, and the language it should check in. */
+		spellcheck?: boolean;
+		lang?: string;
 		/** Uploads a pasted/dropped image and returns its preview URL and id. */
 		onimage: (file: File) => Promise<{ id: string; url: string } | null>;
 		oninput?: () => void;
@@ -190,6 +195,8 @@ export function focus() {
 		bind:this={el}
 		class="area"
 		contenteditable="true"
+		{spellcheck}
+		lang={lang || undefined}
 		role="textbox"
 		aria-multiline="true"
 		aria-label="Message"

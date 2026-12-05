@@ -11,6 +11,7 @@ import ReauthDialog from '$lib/components/ReauthDialog.svelte';
 import Sidebar from '$lib/components/Sidebar.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import { newMail } from '$lib/notify';
+import { badge } from '$lib/pwa.svelte';
 import { app, applyTheme, clearComposeBackups, fail } from '$lib/state.svelte';
 
 let { children } = $props();
@@ -46,6 +47,12 @@ async function refreshFolders() {
 		fail(e);
 	}
 }
+
+// Unread Inbox mail on the installed app's icon.
+$effect(() => {
+	const n = app.folders.find((f) => f.special === 'inbox')?.unread;
+	if (n !== undefined) badge(n);
+});
 
 // Session check, then folders, then live updates for as long as the shell is mounted.
 $effect(() => {
@@ -177,6 +184,9 @@ $effect(() => {
 		display: flex;
 		height: 100vh;
 		height: 100dvh;
+		/* iPhone notch and home bar (viewport-fit=cover in app.html), mostly when installed. */
+		padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+			env(safe-area-inset-left);
 	}
 	.skip {
 		position: fixed;

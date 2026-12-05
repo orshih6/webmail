@@ -1943,7 +1943,7 @@ async fn tools_and_account() {
 
     // ---- vCards: export what you have, import adds contacts.
     let vcf = format!(
-        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Vee {tag}\r\nEMAIL:vee{tag}@example.test\r\nEND:VCARD\r\n"
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Vee {tag}\r\nEMAIL:vee{tag}@example.test\r\nTEL;TYPE=cell:+976 8800 1122\r\nORG:Acme;Sales\r\nTITLE:Buyer\r\nNOTE:line one\\nline two\r\nEND:VCARD\r\n"
     );
     let mut form = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"c.vcf\"\r\nContent-Type: text/vcard\r\n\r\n{vcf}\r\n--{boundary}--\r\n").into_bytes();
     form.truncate(form.len());
@@ -1971,15 +1971,85 @@ async fn tools_and_account() {
         text.contains(&format!("EMAIL;TYPE=INTERNET:vee{tag}@example.test")),
         "{text}"
     );
+    // Phone, organization, job title and notes come in and go back out.
+    for want in [
+        "TEL:+976 8800 1122",
+        "ORG:Acme\\, Sales",
+        "TITLE:Buyer",
+        "NOTE:line one\\nline two",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
     let c = bob.get("/api/contacts").await;
-    let vid = c
+    let vee = c
         .as_array()
         .unwrap()
         .iter()
         .find(|x| x["email"] == format!("vee{tag}@example.test"))
-        .unwrap()["id"]
-        .as_i64()
-        .unwrap();
+        .unwrap()
+        .clone();
+    assert_eq!(vee["phone"], "+976 8800 1122");
+    assert_eq!(vee["organization"], "Acme, Sales");
+    assert_eq!(vee["notes"], "line one\nline two");
+    let vid = vee["id"].as_i64().unwrap();
+    // Editing sets every field; a blank import later keeps them.
+    bob.post(
+        "/api/contacts",
+        json!({"id": vid, "name": format!("Vee {tag}"), "email": format!("vee{tag}@example.test"),
+               "phone": "123", "organization": "Org", "title": "", "notes": "n"}),
+    )
+    .await;
+    let c = bob.get("/api/contacts").await;
+    let vee = c
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == vid)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (vee["phone"].as_str(), vee["title"].as_str()),
+        (Some("123"), Some(""))
+    );
+    bob.post(
+        "/api/contacts",
+        json!({"id": null, "name": format!("Vee {tag}"), "email": format!("vee{tag}@example.test")}),
+    )
+    .await;
+    let c = bob.get("/api/contacts").await;
+    let vee = c
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == vid)
+        .unwrap()
+        .clone();
+    assert_eq!(vee["phone"], "123", "a save without details keeps them");
+    // New preferences: only the offered values are kept.
+    let mut p = bob.get("/api/prefs").await;
+    p["mark_read_seconds"] = json!(7);
+    p["compose_lang"] = json!("en-GB");
+    p["spellcheck"] = json!(false);
+    bob.post("/api/prefs", p.clone()).await;
+    let got = bob.get("/api/prefs").await;
+    assert_eq!(got["mark_read_seconds"], 0, "7 is not offered");
+    assert_eq!(got["compose_lang"], "en-GB");
+    assert_eq!(got["spellcheck"], false);
+    p["mark_read_seconds"] = json!(-1);
+    p["compose_lang"] = json!("<script>");
+    p["spellcheck"] = json!(true);
+    bob.post("/api/prefs", p).await;
+    let got = bob.get("/api/prefs").await;
+    assert_eq!(
+        (
+            got["mark_read_seconds"].as_i64(),
+            got["compose_lang"].as_str()
+        ),
+        (Some(-1), Some(""))
+    );
+    let mut p = got;
+    p["mark_read_seconds"] = json!(0);
+    bob.post("/api/prefs", p).await;
     bob.req("DELETE", &format!("/api/contacts/{vid}"), None)
         .await;
 }

@@ -60,21 +60,31 @@ $effect(() => {
 	const k = keyOf(key.folder, key.uid, key.images);
 	let cancelled = false;
 
+	// Mark read only once it is on screen, after the delay the user chose (Settings →
+	// "Mark messages as read"; -1 = never) — and not at all if the reader has gone by then
+	// (e.g. "mark unread" pressed, or the next message opened).
+	let readTimer: ReturnType<typeof setTimeout> | undefined;
+	const markRead = () => {
+		if (cancelled || !detail || detail.flags.seen) return;
+		detail.flags.seen = true;
+		const c = cache.get(k);
+		if (c) c.flags.seen = true;
+		api('POST', '/messages/flag', {
+			folder: key.folder,
+			uids: [key.uid],
+			flag: 'seen',
+			value: true
+		}).catch(() => {});
+		onloaded?.(detail);
+	};
 	const show = (d: MessageDetail) => {
 		if (cancelled) return;
-		// Mark read only now that it is on screen — and not at all if the reader has
-		// already gone (e.g. "mark unread" pressed while this was loading).
-		if (!d.flags.seen) {
-			d.flags.seen = true;
-			api('POST', '/messages/flag', {
-				folder: key.folder,
-				uids: [key.uid],
-				flag: 'seen',
-				value: true
-			}).catch(() => {});
-		}
 		detail = d;
 		onloaded?.(d);
+		const delay = app.prefs.mark_read_seconds;
+		if (d.flags.seen || delay < 0 || readTimer) return;
+		if (delay === 0) markRead();
+		else readTimer = setTimeout(markRead, delay * 1000);
 	};
 
 	const hit = cache.get(k);
@@ -102,6 +112,7 @@ $effect(() => {
 		.finally(() => !cancelled && (loading = false));
 	return () => {
 		cancelled = true;
+		clearTimeout(readTimer);
 		abort.abort();
 	};
 });

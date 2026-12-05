@@ -65,7 +65,13 @@ It has no user database of its own — people sign in with their mail account.
 - **Accessible** — keyboard-first (`j`/`k`, `r`, `#`, `/`… see Settings → About), screen
   reader labels and announcements, WCAG 2.1 AA contrast in light and dark themes,
   reduced motion. Checked automatically in CI.
-- **Mobile** — one-pane layout with a folder drawer; installable as an app.
+- **Mobile** — one-pane layout with a folder drawer; swipe a message to archive it or mark
+  it read, pull the list down to refresh. Installable as an app (Settings → General → App;
+  on iPhone, Share → Add to Home Screen) with a Compose shortcut and the unread count on
+  its icon.
+- **Reading and writing preferences** — mark messages read at once, after a few seconds or
+  never; the browser's own spell checker, in the language you choose. Contacts keep phone,
+  organization, job title and notes (in and out of vCards).
 
 <p align="center">
   <img src="docs/screenshots/compose-dark.png" alt="Rich-text compose in the dark theme" width="600">

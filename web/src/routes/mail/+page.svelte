@@ -24,6 +24,7 @@ import { allLabels, labelsOf } from '$lib/labels';
 import { laterOptions, when } from '$lib/later';
 import { SHORTCUTS } from '$lib/shortcuts';
 import { app, brand, fail, pageTitle, specialPath, toast, undoToast } from '$lib/state.svelte';
+import { pullToRefresh, type SwipeOptions, swipe } from '$lib/swipe';
 
 // ---- URL is the source of truth: f=folder, m=open uid, q=search, p=page ----------------
 const params = $derived(page.url.searchParams);
@@ -258,9 +259,10 @@ async function setFlag(flag: FlagName, value: boolean, uids = targets()) {
 
 async function remove(
 	kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move' | 'snooze' | 'unsnooze',
-	to?: string
+	to?: string,
+	only?: number[]
 ) {
-	const uids = targets();
+	const uids = only ?? targets();
 	if (!uids.length) return;
 	// From Trash (or with no Trash) a delete is permanent: the one action Undo can't reverse.
 	const permanent = kind === 'delete' && (current?.special === 'trash' || !specialPath('trash'));
@@ -388,13 +390,37 @@ function open(m: MessageSummary) {
 	nav({ m: m.uid });
 }
 
+/** Called when the message is shown, and again once it is marked read. */
 function onloaded(d: MessageDetail) {
+	if (!d.flags.seen) return;
 	const row = list?.messages.find((m) => m.uid === d.uid);
 	if (row && !row.flags.seen) {
 		row.flags.seen = true;
 		const f = app.folders.find((x) => x.path === folder);
 		if (f && f.unread > 0) f.unread--;
 	}
+}
+
+// ---- Phone gestures: swipe a row, pull the list to refresh ----------------------------------
+/** A collapsed conversation acts as a whole, as it reads as one row. */
+function rowUids(r: { msg: MessageSummary; count: number }) {
+	if (r.count > 1 && !expanded.has(r.msg.thread_key))
+		return (list?.messages ?? [])
+			.filter((x) => x.thread_key === r.msg.thread_key)
+			.map((x) => x.uid);
+	return [r.msg.uid];
+}
+function swipeFor(r: { msg: MessageSummary; count: number; unread: boolean }): SwipeOptions {
+	const uids = rowUids(r);
+	return {
+		left:
+			inArchive || current?.special === 'trash'
+				? { label: 'Delete', tone: 'danger', run: () => remove('delete', undefined, uids) }
+				: { label: 'Archive', run: () => remove('archive', undefined, uids) },
+		right: r.unread
+			? { label: 'Read', tone: 'neutral', run: () => setFlag('seen', true, uids) }
+			: { label: 'Unread', tone: 'neutral', run: () => setFlag('seen', false, uids) }
+	};
 }
 
 // ---- Labels -------------------------------------------------------------------------------
@@ -972,10 +998,16 @@ function onkey(e: KeyboardEvent) {
 			</ul>
 		{:else}
 
-		<ul class="rows" aria-busy={loading} aria-label="{current?.name ?? 'Messages'}">
+		<ul
+			class="rows"
+			aria-busy={loading}
+			aria-label="{current?.name ?? 'Messages'}"
+			use:pullToRefresh={{ run: () => app.changed++, busy: loading || refreshing }}
+		>
 			{#each rows as r (r.msg.uid)}
 				{@const m = r.msg}
 				<li
+					use:swipe={swipeFor(r)}
 					data-uid={m.uid}
 					draggable="true"
 					ondragstart={(e) => dragStart(e, m)}
@@ -1576,6 +1608,80 @@ function onkey(e: KeyboardEvent) {
 	.rows li {
 		position: relative;
 		border-bottom: 1px solid var(--border);
+	}
+	/* Swipe (lib/swipe.ts): the row slides over a coloured band naming the action. */
+	.rows li:global(.swiping) {
+		overflow: hidden;
+		background: var(--accent) !important;
+	}
+	.rows li:global(.swiping[data-swipe-tone='danger']) {
+		background: var(--danger) !important;
+	}
+	.rows li:global(.swiping[data-swipe-tone='neutral']) {
+		background: var(--text-soft) !important;
+	}
+	.rows li:global(.swiping)::after {
+		content: attr(data-swipe-label);
+		position: absolute;
+		top: 0;
+		bottom: 0;
+		display: flex;
+		align-items: center;
+		padding: 0 22px;
+		color: var(--bg);
+		font-weight: 600;
+		opacity: 0.75;
+		transition: opacity 0.1s;
+	}
+	.rows li:global(.swipe-armed)::after {
+		opacity: 1;
+	}
+	.rows li:global(.swiping[data-swipe-side='left'])::after {
+		right: 0;
+	}
+	.rows li:global(.swiping[data-swipe-side='right'])::after {
+		left: 0;
+	}
+	.rows li:global(.swiping) > * {
+		transform: translateX(var(--swipe, 0));
+		z-index: 1;
+	}
+	.rows li:global(.swiping) > .row {
+		position: relative;
+		background: var(--bg);
+	}
+	.rows li:global(.swipe-anim) > * {
+		transition: transform 0.17s ease-out;
+	}
+	/* Pull to refresh: the list moves down under a hint. */
+	.rows {
+		position: relative;
+		overscroll-behavior-y: contain;
+	}
+	.rows:global(.pulling) > li:first-child,
+	.rows:global(.pull-release) > li:first-child {
+		margin-top: var(--pull, 0);
+	}
+	.rows:global(.pull-release) > li:first-child {
+		transition: margin-top 0.2s;
+	}
+	.rows:global(.pulling)::before {
+		content: '↓  Pull to refresh';
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		height: var(--pull, 0);
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		overflow: hidden;
+		font-size: 12.5px;
+		color: var(--text-faint);
+	}
+	.rows:global(.pull-armed)::before {
+		content: '↻  Release to refresh';
+		color: var(--accent);
 	}
 	.rows li:hover {
 		background: var(--bg-hover);

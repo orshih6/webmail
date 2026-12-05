@@ -4,4 +4,8 @@ export type Contact = { id: number, name: string, email: string,
 /**
  * False for addresses only collected from sent mail.
  */
-saved: boolean, };
+saved: boolean, phone: string, organization: string, 
+/**
+ * Job title.
+ */
+title: string, notes: string, };

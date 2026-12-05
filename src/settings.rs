@@ -32,6 +32,20 @@ pub async fn save_prefs(db: &PgPool, owner: &str, p: &Prefs) -> AppResult<Prefs>
     if !matches!(p.auto_logout_minutes, 0 | 5 | 15 | 30 | 60 | 240) {
         p.auto_logout_minutes = 0;
     }
+    if !matches!(p.mark_read_seconds, -1 | 0 | 5 | 10 | 20 | 30) {
+        p.mark_read_seconds = 0;
+    }
+    // A language tag such as "en", "en-GB" or "mn"; anything else means the browser's own.
+    let lang = p.compose_lang.trim();
+    p.compose_lang = if lang.len() <= 12
+        && lang
+            .split('-')
+            .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        lang.to_owned()
+    } else {
+        String::new()
+    };
     // Five labels, each a short line; blanks fall back to the default name.
     let defaults = crate::types::DEFAULT_LABELS;
     p.labels = (0..5)
@@ -220,7 +234,7 @@ pub async fn delete_identity(db: &PgPool, owner: &str, id: i64) -> AppResult<Vec
     identities(db, owner).await
 }
 
-type ContactRow = (i64, String, String, bool);
+type ContactRow = (i64, String, String, bool, String, String, String, String);
 
 fn contact(r: ContactRow) -> Contact {
     Contact {
@@ -228,7 +242,22 @@ fn contact(r: ContactRow) -> Contact {
         name: r.1,
         email: r.2,
         saved: r.3,
+        phone: r.4,
+        organization: r.5,
+        title: r.6,
+        notes: r.7,
     }
+}
+
+/// Notes may span lines; everything else on a contact is one line.
+fn clean_notes(s: &str) -> AppResult<String> {
+    let s = s.trim().replace("\r\n", "\n");
+    if s.len() > 5000 {
+        return Err(AppError::BadRequest("notes are too long".into()));
+    }
+    Ok(s.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect())
 }
 
 /// Autocomplete when `q` is set (10 best, most used first); otherwise the saved address
@@ -238,11 +267,13 @@ pub async fn contacts(db: &PgPool, owner: &str, q: Option<&str>) -> AppResult<Ve
         Some(q) => {
             let pat = format!("%{}%", q.replace(['\\', '%', '_'], ""));
             sqlx::query_as(
-                "SELECT id, name, email, saved FROM contacts
+                "SELECT id, name, email, saved, phone, organization, title, notes FROM contacts
                  WHERE owner = $1 AND (email ILIKE $2 OR name ILIKE $2)
                  ORDER BY saved DESC, use_count DESC, last_used_at DESC NULLS LAST
                  LIMIT 10",
+
             )
+
             .bind(owner)
             .bind(pat)
             .fetch_all(db)
@@ -250,9 +281,11 @@ pub async fn contacts(db: &PgPool, owner: &str, q: Option<&str>) -> AppResult<Ve
         }
         None => {
             sqlx::query_as(
-                "SELECT id, name, email, saved FROM contacts WHERE owner = $1 AND saved
+                "SELECT id, name, email, saved, phone, organization, title, notes FROM contacts WHERE owner = $1 AND saved
                  ORDER BY lower(coalesce(nullif(name, ''), email))",
+
             )
+
             .bind(owner)
             .fetch_all(db)
             .await?
@@ -266,16 +299,27 @@ pub async fn save_contact(db: &PgPool, owner: &str, c: &ContactInput) -> AppResu
     let email = clean_line(&c.email, "email", 254)?;
     lettre::Address::from_str(&email)
         .map_err(|_| AppError::BadRequest("not an email address".into()))?;
+    let phone = clean_line(&c.phone, "phone", 64)?;
+    let organization = clean_line(&c.organization, "organization", 200)?;
+    let title = clean_line(&c.title, "job title", 200)?;
+    let notes = clean_notes(&c.notes)?;
 
     let row: Option<ContactRow> = match c.id {
         Some(id) => sqlx::query_as(
-            "UPDATE contacts SET name = $3, email = $4, saved = true
-                 WHERE id = $1 AND owner = $2 RETURNING id, name, email, saved",
+            "UPDATE contacts SET name = $3, email = $4, saved = true,
+                 phone = $5, organization = $6, title = $7, notes = $8
+                 WHERE id = $1 AND owner = $2 RETURNING id, name, email, saved, phone, organization, title, notes",
+
         )
+
         .bind(id)
         .bind(owner)
         .bind(&name)
         .bind(&email)
+        .bind(&phone)
+        .bind(&organization)
+        .bind(&title)
+        .bind(&notes)
         .fetch_optional(db)
         .await
         .map_err(unique_violation)?,
@@ -287,16 +331,28 @@ pub async fn save_contact(db: &PgPool, owner: &str, c: &ContactInput) -> AppResu
             if n.0 >= MAX_CONTACTS {
                 return Err(AppError::BadRequest("address book is full".into()));
             }
-            // Saving an address that was only collected promotes it.
+            // Saving an address that was only collected promotes it. Details given now fill
+            // in; ones left blank keep what was there (an import doesn't wipe a phone number).
             sqlx::query_as(
-                "INSERT INTO contacts (owner, name, email, saved) VALUES ($1, $2, $3, true)
+                "INSERT INTO contacts (owner, name, email, saved, phone, organization, title, notes)
+                 VALUES ($1, $2, $3, true, $4, $5, $6, $7)
                  ON CONFLICT (owner, lower(email)) DO UPDATE
-                   SET name = EXCLUDED.name, saved = true
-                 RETURNING id, name, email, saved",
+                   SET name = EXCLUDED.name, saved = true,
+                       phone = coalesce(nullif(EXCLUDED.phone, ''), contacts.phone),
+                       organization = coalesce(nullif(EXCLUDED.organization, ''), contacts.organization),
+                       title = coalesce(nullif(EXCLUDED.title, ''), contacts.title),
+                       notes = coalesce(nullif(EXCLUDED.notes, ''), contacts.notes)
+                 RETURNING id, name, email, saved, phone, organization, title, notes",
+
             )
+
             .bind(owner)
             .bind(&name)
             .bind(&email)
+            .bind(&phone)
+            .bind(&organization)
+            .bind(&title)
+            .bind(&notes)
             .fetch_optional(db)
             .await?
         }

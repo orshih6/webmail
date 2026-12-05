@@ -31,4 +31,16 @@ labels: Array<string>,
 /**
  * Sign out after this many minutes without activity (0: only after 12 idle hours).
  */
-auto_logout_minutes: number, };
+auto_logout_minutes: number, 
+/**
+ * Mark an opened message read after this many seconds (0: at once, -1: never).
+ */
+mark_read_seconds: number, 
+/**
+ * Underline misspelled words while writing (the browser's own checker).
+ */
+spellcheck: boolean, 
+/**
+ * Language new messages are written in, for the spell checker ("" = the browser's).
+ */
+compose_lang: string, };

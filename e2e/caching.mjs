@@ -10,8 +10,11 @@ const browser = await launch();
 const p = await (await browser.newContext({ viewport: { width: 1400, height: 900 } })).newPage();
 p.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
 p.on('console', (m) => m.type() === 'error' && !EXPECTED_NOISE.test(m.text()) && problems.push(m.text()));
+// Uids whose /api/message response has fully arrived: only then is the message cached.
+// (Waiting for the request to be *sent* raced on slow CI machines: j was pressed while the
+// prefetch was still in flight, so the slowed request ran instead of the cache.)
 const fetched = [];
-p.on('request', (r) => {
+p.on('requestfinished', (r) => {
   const u = new URL(r.url());
   if (u.pathname === '/api/message') fetched.push(u.searchParams.get('uid'));
 });
@@ -36,7 +39,8 @@ const [first, second] = [await uidAt(0), await uidAt(1)];
 const secondSubject = await subjectAt(1);
 await p.locator('.rows li .row').first().click();
 await p.waitForSelector('article h2');
-for (let i = 0; i < 40 && !fetched.includes(second); i++) await p.waitForTimeout(100);
+for (let i = 0; i < 100 && !fetched.includes(second); i++) await p.waitForTimeout(100);
+await p.waitForTimeout(100); // the response handler stores it right after it arrives
 if (!fetched.includes(second)) problems.push('next message was not prefetched');
 step('opening a message prefetches the next one');
 

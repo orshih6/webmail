@@ -643,17 +643,40 @@ pub async fn contacts_export(
             c.name.clone()
         };
         out.push_str(&format!(
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:{}\r\nN:;{};;;\r\nEMAIL;TYPE=INTERNET:{}\r\nEND:VCARD\r\n",
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:{}\r\nN:;{};;;\r\nEMAIL;TYPE=INTERNET:{}\r\n",
             vcard_escape(&fn_),
             vcard_escape(&c.name),
             c.email
         ));
+        for (prop, v) in [
+            ("TEL", &c.phone),
+            ("ORG", &c.organization),
+            ("TITLE", &c.title),
+            ("NOTE", &c.notes),
+        ] {
+            if !v.is_empty() {
+                out.push_str(&format!("{prop}:{}\r\n", vcard_escape(v)));
+            }
+        }
+        out.push_str("END:VCARD\r\n");
     }
     download("text/vcard; charset=utf-8", &name, Body::from(out))
 }
 
-/// (name, emails) from vCard text (2.1, 3.0, 4.0): FN, else N; every EMAIL.
-pub fn parse_vcards(text: &str) -> Vec<(String, Vec<String>)> {
+/// One card from a vCard file: FN (else N), every EMAIL, and the first TEL, ORG, TITLE
+/// and NOTE.
+#[derive(Debug, Default, PartialEq)]
+pub struct Card {
+    pub name: String,
+    pub emails: Vec<String>,
+    pub phone: String,
+    pub organization: String,
+    pub title: String,
+    pub notes: String,
+}
+
+/// Cards with at least one address, from vCard text (2.1, 3.0, 4.0).
+pub fn parse_vcards(text: &str) -> Vec<Card> {
     let mut lines: Vec<String> = Vec::new();
     for l in text.replace("\r\n", "\n").split('\n') {
         if let Some(rest) = l.strip_prefix([' ', '\t'])
@@ -670,8 +693,21 @@ pub fn parse_vcards(text: &str) -> Vec<(String, Vec<String>)> {
             .replace("\\n", " ")
             .replace("\\\\", "\\")
     };
+    // Notes keep their line breaks.
+    let unescape_note = |v: &str| {
+        v.replace("\\n", "\n")
+            .replace("\\N", "\n")
+            .replace("\\,", ",")
+            .replace("\\;", ";")
+            .replace("\\\\", "\\")
+    };
+    let first = |slot: &mut String, v: String| {
+        if slot.is_empty() {
+            *slot = v.chars().take(5000).collect();
+        }
+    };
     let mut out = Vec::new();
-    let (mut name, mut n, mut emails) = (String::new(), String::new(), Vec::new());
+    let (mut name, mut n, mut card) = (String::new(), String::new(), Card::default());
     for l in lines {
         let Some((head, value)) = l.split_once(':') else {
             continue;
@@ -679,7 +715,7 @@ pub fn parse_vcards(text: &str) -> Vec<(String, Vec<String>)> {
         let prop = head.split(';').next().unwrap_or("").to_ascii_uppercase();
         let prop = prop.rsplit('.').next().unwrap_or(&prop).to_owned(); // item1.EMAIL
         match prop.as_str() {
-            "BEGIN" => (name, n, emails) = (String::new(), String::new(), Vec::new()),
+            "BEGIN" => (name, n, card) = (String::new(), String::new(), Card::default()),
             "FN" => name = unescape(value.trim()),
             "N" => {
                 let parts: Vec<&str> = value.split(';').collect();
@@ -694,16 +730,41 @@ pub fn parse_vcards(text: &str) -> Vec<(String, Vec<String>)> {
             "EMAIL" => {
                 let e = value.trim().trim_start_matches("mailto:").to_owned();
                 if !e.is_empty() {
-                    emails.push(e);
+                    card.emails.push(e);
                 }
             }
-            "END" if !emails.is_empty() => {
-                let nm = if name.is_empty() {
+            "TEL" => first(
+                &mut card.phone,
+                unescape(value.trim().trim_start_matches("tel:"))
+                    .chars()
+                    .take(64)
+                    .collect(),
+            ),
+            // ORG is "Company;Department": keep both, readable.
+            "ORG" => first(
+                &mut card.organization,
+                value
+                    .split(';')
+                    .map(|p| unescape(p.trim()))
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .chars()
+                    .take(200)
+                    .collect(),
+            ),
+            "TITLE" => first(
+                &mut card.title,
+                unescape(value.trim()).chars().take(200).collect(),
+            ),
+            "NOTE" => first(&mut card.notes, unescape_note(value.trim())),
+            "END" if !card.emails.is_empty() => {
+                card.name = if name.is_empty() {
                     n.clone()
                 } else {
                     name.clone()
                 };
-                out.push((nm, std::mem::take(&mut emails)));
+                out.push(std::mem::take(&mut card));
             }
             _ => {}
         }
@@ -731,12 +792,16 @@ pub async fn contacts_import(
         }
     }
     let (mut imported, mut skipped) = (0, 0);
-    for (name, emails) in parse_vcards(&text).into_iter().take(5000) {
-        for email in emails {
+    for card in parse_vcards(&text).into_iter().take(5000) {
+        for email in &card.emails {
             let input = crate::types::ContactInput {
                 id: None,
-                name: name.clone(),
-                email,
+                name: card.name.clone(),
+                email: email.clone(),
+                phone: card.phone.clone(),
+                organization: card.organization.clone(),
+                title: card.title.clone(),
+                notes: card.notes.clone(),
             };
             match crate::settings::save_contact(&st.db, &auth.email, &input).await {
                 Ok(_) => imported += 1,
@@ -903,16 +968,24 @@ mod tests {
 
     #[test]
     fn vcards() {
-        let v = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Gina G\\, PhD\r\nEMAIL;TYPE=work:gina@x.test\r\nitem1.EMAIL:g2@x.test\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nN:Smith;Hal\r\nEMAIL;INTERNET:hal@x.test\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:No mail\r\nEND:VCARD\r\n";
+        let v = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Gina G\\, PhD\r\nEMAIL;TYPE=work:gina@x.test\r\nitem1.EMAIL:g2@x.test\r\nTEL;TYPE=cell:+976 9911 2233\r\nTEL:second\r\nORG:Acme\\, Inc.;Sales\r\nTITLE:Lead\r\nNOTE:met in UB\\nlikes tea\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nN:Smith;Hal\r\nEMAIL;INTERNET:hal@x.test\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN:No mail\r\nEND:VCARD\r\n";
         let p = parse_vcards(v);
         assert_eq!(
             p,
             vec![
-                (
-                    "Gina G, PhD".into(),
-                    vec!["gina@x.test".into(), "g2@x.test".into()]
-                ),
-                ("Hal Smith".into(), vec!["hal@x.test".into()]),
+                Card {
+                    name: "Gina G, PhD".into(),
+                    emails: vec!["gina@x.test".into(), "g2@x.test".into()],
+                    phone: "+976 9911 2233".into(),
+                    organization: "Acme, Inc., Sales".into(),
+                    title: "Lead".into(),
+                    notes: "met in UB\nlikes tea".into(),
+                },
+                Card {
+                    name: "Hal Smith".into(),
+                    emails: vec!["hal@x.test".into()],
+                    ..Card::default()
+                },
             ]
         );
     }

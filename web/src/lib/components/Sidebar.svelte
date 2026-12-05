@@ -656,7 +656,10 @@ async function logout() {
 			position: fixed;
 			inset: 0 auto 0 0;
 			z-index: 50;
-			width: 280px;
+			width: calc(280px + env(safe-area-inset-left));
+			padding-top: calc(14px + env(safe-area-inset-top));
+			padding-bottom: calc(10px + env(safe-area-inset-bottom));
+			padding-left: calc(10px + env(safe-area-inset-left));
 			transform: translateX(-100%);
 			transition: transform 0.2s ease;
 		}

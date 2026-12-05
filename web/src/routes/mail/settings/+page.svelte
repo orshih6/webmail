@@ -23,6 +23,7 @@ import Skeleton from '$lib/components/Skeleton.svelte';
 import { full, size } from '$lib/format';
 import { allLabels } from '$lib/labels';
 import { askPermission, permission, test as testAlert } from '$lib/notify';
+import { appleMobile, install, pwa } from '$lib/pwa.svelte';
 import { SHORTCUTS } from '$lib/shortcuts';
 import { app, applyTheme, brand, fail, pageTitle, toast } from '$lib/state.svelte';
 
@@ -57,6 +58,25 @@ const tabs = $derived<[Tab, string][]>([
 ]);
 
 // ---- General ----------------------------------------------------------------------------
+/** "" = whatever the browser uses; others set the message's `lang` for its spell checker. */
+const SPELL_LANGS: [string, string][] = [
+	['', 'Browser default'],
+	['en-US', 'English (US)'],
+	['en-GB', 'English (UK)'],
+	['mn', 'Монгол'],
+	['ru', 'Русский'],
+	['de', 'Deutsch'],
+	['fr', 'Français'],
+	['es', 'Español'],
+	['zh', '中文'],
+	['ja', '日本語'],
+	['ko', '한국어']
+];
+
+async function installApp() {
+	if (await install()) toast(`${brand.app_name} is installed`);
+}
+
 async function savePrefs(patch: Partial<Prefs>) {
 	const before = { ...app.prefs };
 	Object.assign(app.prefs, patch);
@@ -452,8 +472,19 @@ let filter = $state('');
 let newName = $state('');
 let newEmail = $state('');
 let editingContact = $state<number | null>(null);
-let editName = $state('');
-let editEmail = $state('');
+/** The contact being edited: every field the address book keeps. */
+let ed = $state({ name: '', email: '', phone: '', organization: '', title: '', notes: '' });
+function editContact(c: Contact) {
+	editingContact = c.id;
+	ed = {
+		name: c.name,
+		email: c.email,
+		phone: c.phone,
+		organization: c.organization,
+		title: c.title,
+		notes: c.notes
+	};
+}
 
 const shortcuts = SHORTCUTS;
 
@@ -571,7 +602,15 @@ async function loadContacts() {
 async function addContact(e: SubmitEvent) {
 	e.preventDefault();
 	try {
-		await api<Contact>('POST', '/contacts', { id: null, name: newName, email: newEmail });
+		await api<Contact>('POST', '/contacts', {
+			id: null,
+			name: newName,
+			email: newEmail,
+			phone: '',
+			organization: '',
+			title: '',
+			notes: ''
+		});
 		newName = newEmail = '';
 		await loadContacts();
 	} catch (err) {
@@ -581,7 +620,7 @@ async function addContact(e: SubmitEvent) {
 
 async function saveContact(c: Contact) {
 	try {
-		await api<Contact>('POST', '/contacts', { id: c.id, name: editName, email: editEmail });
+		await api<Contact>('POST', '/contacts', { id: c.id, ...ed });
 		editingContact = null;
 		await loadContacts();
 	} catch (e) {
@@ -776,6 +815,12 @@ $effect(() => {
 					<input type="checkbox" checked={app.prefs.conversations} onchange={(e) => savePrefs({ conversations: e.currentTarget.checked })} />
 					<span>Group messages into conversations</span>
 				</label>
+				<label class="line">
+					<span>Mark messages as read</span>
+					<select class="field small" value={String(app.prefs.mark_read_seconds)} onchange={(e) => savePrefs({ mark_read_seconds: Number(e.currentTarget.value) })}>
+						{#each [[0, 'As soon as I open them'], [5, 'After 5 seconds'], [10, 'After 10 seconds'], [20, 'After 20 seconds'], [30, 'After 30 seconds'], [-1, 'Never (I mark them)']] as [v, label] (v)}<option value={String(v)}>{label}</option>{/each}
+					</select>
+				</label>
 			</div>
 			<div class="group">
 				<h2>Writing</h2>
@@ -783,6 +828,33 @@ $effect(() => {
 					<input type="checkbox" checked={app.prefs.compose_html} onchange={(e) => savePrefs({ compose_html: e.currentTarget.checked })} />
 					<span>Write new messages in rich text (bold, lists, links, images)</span>
 				</label>
+				<label class="line">
+					<input type="checkbox" checked={app.prefs.spellcheck} onchange={(e) => savePrefs({ spellcheck: e.currentTarget.checked })} />
+					<span>Underline spelling mistakes while I write</span>
+				</label>
+				<label class="line">
+					<span>Spelling language</span>
+					<select class="field small" value={app.prefs.compose_lang} disabled={!app.prefs.spellcheck} onchange={(e) => savePrefs({ compose_lang: e.currentTarget.value })}>
+						{#each SPELL_LANGS as [v, label] (v)}<option value={v}>{label}</option>{/each}
+					</select>
+				</label>
+				<p class="hint">Your browser checks the spelling, on your device: nothing is sent anywhere. Some browsers need that language’s dictionary turned on in their own settings.</p>
+			</div>
+			<div class="group">
+				<h2>App</h2>
+				{#if pwa.installed}
+					<p class="hint">You’re using {brand.app_name} as an installed app.</p>
+				{:else if pwa.prompt}
+					<p class="hint">Install {brand.app_name} to open it from your home screen or dock, in its own window, with the unread count on its icon.</p>
+					<button class="btn" onclick={installApp}><Icon name="download" size={16} /> Install app</button>
+				{:else if appleMobile()}
+					<p class="hint">
+						To put {brand.app_name} on your home screen: tap <strong>Share</strong> (the square with an arrow) in Safari, then
+						<strong>Add to Home Screen</strong>. It opens full screen, like an app.
+					</p>
+				{:else}
+					<p class="hint">Your browser can install {brand.app_name} as an app from its menu (look for “Install” or “Add to Home screen”).</p>
+				{/if}
 			</div>
 			<div class="group">
 				<h2>New mail</h2>
@@ -1252,15 +1324,37 @@ $effect(() => {
 				{#each shown as c (c.id)}
 					<li>
 						{#if editingContact === c.id}
-							<input class="field" bind:value={editName} aria-label="Name" />
-							<input class="field" type="email" bind:value={editEmail} aria-label="Email" />
-							<button class="btn primary" onclick={() => saveContact(c)}>Save</button>
-							<button class="btn" onclick={() => (editingContact = null)}>Cancel</button>
+							<form
+								class="contact-form"
+								onsubmit={(e) => {
+									e.preventDefault();
+									saveContact(c);
+								}}
+							>
+								<label><span>Name</span><input class="field" bind:value={ed.name} maxlength="200" /></label>
+								<label><span>Email</span><input class="field" type="email" required bind:value={ed.email} /></label>
+								<label><span>Phone</span><input class="field" type="tel" bind:value={ed.phone} maxlength="64" /></label>
+								<label><span>Organization</span><input class="field" bind:value={ed.organization} maxlength="200" /></label>
+								<label><span>Job title</span><input class="field" bind:value={ed.title} maxlength="200" /></label>
+								<label class="wide"><span>Notes</span><textarea class="field" rows="3" bind:value={ed.notes} maxlength="5000"></textarea></label>
+								<div class="wide actions-row">
+									<button class="btn primary" type="submit">Save</button>
+									<button class="btn" type="button" onclick={() => (editingContact = null)}>Cancel</button>
+								</div>
+							</form>
 						{:else}
 							<div class="avatar" aria-hidden="true">{(c.name || c.email).charAt(0).toUpperCase()}</div>
 							<div class="card-main">
 								<strong>{c.name || c.email}</strong>
 								{#if c.name}<div class="sub">{c.email}</div>{/if}
+								{#if c.title || c.organization || c.phone}
+									<div class="sub details">
+										{[c.title, c.organization].filter(Boolean).join(' · ')}{#if c.phone}{#if c.title || c.organization}{' · '}{/if}<a
+												href="tel:{c.phone.replace(/[^+\d]/g, '')}">{c.phone}</a
+											>{/if}
+									</div>
+								{/if}
+								{#if c.notes}<div class="sub notes">{c.notes}</div>{/if}
 							</div>
 							<button class="icon-btn" title="Write to {c.email}" aria-label="Write" onclick={() => goto(`/mail/compose?${qs({ to: c.name ? `${c.name} <${c.email}>` : c.email })}`)}><Icon name="pen" /></button>
 							<Menu label="Groups for {c.name || c.email}" items={groupItems(c)}>
@@ -1269,11 +1363,7 @@ $effect(() => {
 							<button
 								class="icon-btn"
 								aria-label="Edit contact"
-								onclick={() => {
-									editingContact = c.id;
-									editName = c.name;
-									editEmail = c.email;
-								}}><Icon name="draft" /></button
+								onclick={() => editContact(c)}><Icon name="draft" /></button
 							>
 							<button class="icon-btn" aria-label="Delete contact" onclick={() => deleteContact(c)}><Icon name="trash" /></button>
 						{/if}
@@ -1511,6 +1601,51 @@ $effect(() => {
 	.empty {
 		color: var(--text-faint);
 		border: 0 !important;
+	}
+	.contact-form {
+		flex: 1;
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 10px 12px;
+		padding: 12px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg-soft);
+	}
+	.contact-form label {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		font-size: 12.5px;
+		color: var(--text-soft);
+	}
+	.contact-form .wide {
+		grid-column: 1 / -1;
+	}
+	.contact-form textarea {
+		height: auto;
+		padding: 8px 10px;
+		resize: vertical;
+	}
+	.actions-row {
+		display: flex;
+		gap: 8px;
+	}
+	@media (max-width: 520px) {
+		.contact-form {
+			grid-template-columns: 1fr;
+		}
+	}
+	.details a {
+		color: inherit;
+	}
+	.notes {
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
+		white-space: pre-line;
 	}
 	.sig-editor {
 		border: 1px solid var(--border);

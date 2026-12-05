@@ -83,13 +83,22 @@ async fn manifest(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let body = serde_json::json!({
+        "id": "/",
         "name": st.config.app_name,
         "short_name": st.config.app_name,
+        "description": "Email",
         "start_url": "/mail?f=INBOX",
         "scope": "/",
         "display": "standalone",
         "background_color": "#ffffff",
-        "theme_color": "#3b5bdb",
+        // The page's own theme-color meta tags (light and dark) take over once it loads.
+        "theme_color": "#ffffff",
+        "categories": ["productivity", "business"],
+        // Long-press the app icon.
+        "shortcuts": [
+            { "name": "Compose", "url": "/mail/compose", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
+            { "name": "Inbox", "url": "/mail?f=INBOX", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] }
+        ],
         "icons": [
             { "src": "/icons/logo.svg", "sizes": "any", "type": "image/svg+xml" },
             { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },

@@ -390,6 +390,12 @@ pub struct Prefs {
     pub labels: Vec<String>,
     /// Sign out after this many minutes without activity (0: only after 12 idle hours).
     pub auto_logout_minutes: u32,
+    /// Mark an opened message read after this many seconds (0: at once, -1: never).
+    pub mark_read_seconds: i32,
+    /// Underline misspelled words while writing (the browser's own checker).
+    pub spellcheck: bool,
+    /// Language new messages are written in, for the spell checker ("" = the browser's).
+    pub compose_lang: String,
 }
 
 pub const DEFAULT_LABELS: [&str; 5] = ["Important", "Work", "Personal", "To do", "Later"];
@@ -409,6 +415,9 @@ impl Default for Prefs {
             undo_send_seconds: 5,
             labels: DEFAULT_LABELS.iter().map(|s| (*s).to_owned()).collect(),
             auto_logout_minutes: 0,
+            mark_read_seconds: 0,
+            spellcheck: true,
+            compose_lang: String::new(),
         }
     }
 }
@@ -498,6 +507,11 @@ pub struct Contact {
     pub email: String,
     /// False for addresses only collected from sent mail.
     pub saved: bool,
+    pub phone: String,
+    pub organization: String,
+    /// Job title.
+    pub title: String,
+    pub notes: String,
 }
 
 #[derive(Deserialize, TS, Debug)]
@@ -507,6 +521,14 @@ pub struct ContactInput {
     pub id: Option<i64>,
     pub name: String,
     pub email: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub organization: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Serialize, TS, Clone, Debug)]

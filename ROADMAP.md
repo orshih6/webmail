@@ -41,5 +41,8 @@ issue first for anything large.
 - Undo send, unsubscribe, filter from a message, forward as attachment, redirect, priority,
   PDF preview, search operators and form, labels, folder visibility, import / export
   (mail and vCard), change password, auto sign-out.
+- Phones: swipe to archive / mark read, pull to refresh, installable app polish (install
+  button, shortcuts, icon badge, safe areas). Mark-as-read delay, spell-check language,
+  contact phone / organization / title / notes.
 - Block sender, attachment reminder, mute conversation, shortcut help, storage page,
   print conversation, templates, formatted signatures.

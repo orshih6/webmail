@@ -856,11 +856,27 @@ const title = $derived(
 				<label class="row"><span>Cc</span><RecipientInput bind:value={cc} label="Cc" /></label>
 				<label class="row"><span>Bcc</span><RecipientInput bind:value={bcc} label="Bcc" /></label>
 			{/if}
-			<label class="row"><span>Subject</span><input bind:value={subject} /></label>
+			<label class="row"
+				><span>Subject</span><input bind:value={subject} spellcheck={app.prefs.spellcheck} lang={app.prefs.compose_lang || undefined} /></label
+			>
 			{#if rich}
-				<RichEditor bind:this={editor} bind:html onimage={uploadInline} oninput={() => (dirty = true)} />
+				<RichEditor
+					bind:this={editor}
+					bind:html
+					onimage={uploadInline}
+					oninput={() => (dirty = true)}
+					spellcheck={app.prefs.spellcheck}
+					lang={app.prefs.compose_lang}
+				/>
 			{:else}
-				<textarea bind:this={bodyEl} bind:value={text} aria-label="Message" placeholder="Write your message…"></textarea>
+				<textarea
+					bind:this={bodyEl}
+					bind:value={text}
+					aria-label="Message"
+					placeholder="Write your message…"
+					spellcheck={app.prefs.spellcheck}
+					lang={app.prefs.compose_lang || undefined}
+				></textarea>
 			{/if}
 		</div>
 
