@@ -849,8 +849,9 @@ $effect(() => {
 					<button class="btn" onclick={installApp}><Icon name="download" size={16} /> Install app</button>
 				{:else if appleMobile()}
 					<p class="hint">
-						To put {brand.app_name} on your home screen: tap <strong>Share</strong> (the square with an arrow) in Safari, then
-						<strong>Add to Home Screen</strong>. It opens full screen, like an app.
+						To put {brand.app_name} on your home screen, in Safari tap <strong>Share</strong> (on iOS 26 it is in the
+						<strong>•••</strong> menu next to the address bar; before that, the square with an arrow), then
+						<strong>Add to Home Screen</strong> and keep <strong>Open as Web App</strong> on. It opens full screen, like an app.
 					</p>
 				{:else}
 					<p class="hint">Your browser can install {brand.app_name} as an app from its menu (look for “Install” or “Add to Home screen”).</p>
