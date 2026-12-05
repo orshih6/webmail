@@ -265,6 +265,16 @@ step('this browser stays signed in');
 execFileSync('docker', ['exec', 'webmail-dev-mail-1', 'setup', 'email', 'update', 'dave@example.test', 'davepass']);
 // The mail server applies it within seconds; later suites sign in as dave.
 await until(async () => accepts('dave@example.test', 'davepass'), "dave's password restored", 60000);
+// …and the server has finished reloading: webmail reaches the mailbox again.
+await until(async () => {
+  try {
+    const dv = await apiClient('dave@example.test', 'davepass');
+    await dv('GET', '/api/folders');
+    return true;
+  } catch {
+    return false;
+  }
+}, 'mail server back after the password change', 60000);
 
 await browser.close();
 pwApi.close();
