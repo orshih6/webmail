@@ -1238,13 +1238,14 @@ async fn organising_mail() {
     bob.post("/api/folders/delete", json!({"folder": target}))
         .await;
 
-    // ---- Contact groups: owner-scoped, suggested while typing, expand to members.
+    // ---- Contact groups: owner-scoped, suggested while typing, expand to members. Bob owns
+    // them: the settings test empties alice's address book while running in parallel.
     let mut ids = vec![];
     for (n, e) in [
         ("Gina", format!("gina{tag}@example.test")),
         ("Hal", format!("hal{tag}@example.test")),
     ] {
-        let res = alice
+        let res = bob
             .req(
                 "POST",
                 "/api/contacts",
@@ -1253,7 +1254,7 @@ async fn organising_mail() {
             .await;
         ids.push(json_body(res).await["id"].as_i64().unwrap());
     }
-    let res = alice
+    let res = bob
         .req(
             "POST",
             "/api/groups",
@@ -1262,7 +1263,7 @@ async fn organising_mail() {
         .await;
     let group = json_body(res).await;
     let gid = group["id"].as_i64().unwrap();
-    let res = alice
+    let res = bob
         .req(
             "POST",
             "/api/groups",
@@ -1271,17 +1272,16 @@ async fn organising_mail() {
         .await;
     assert_eq!(res.status(), 400, "names are unique, ignoring case");
     let g = json_body(
-        alice
-            .req(
-                "POST",
-                &format!("/api/groups/{gid}/members"),
-                Some(json!({"contacts": ids, "add": true})),
-            )
-            .await,
+        bob.req(
+            "POST",
+            &format!("/api/groups/{gid}/members"),
+            Some(json!({"contacts": ids, "add": true})),
+        )
+        .await,
     )
     .await;
     assert_eq!(g["members"].as_array().unwrap().len(), 2);
-    let hits = alice.get(&format!("/api/recipients?q=team{tag}")).await;
+    let hits = bob.get(&format!("/api/recipients?q=team{tag}")).await;
     let first = &hits[0];
     assert_eq!(first["kind"], "group");
     assert_eq!(
@@ -1292,19 +1292,20 @@ async fn organising_mail() {
         first["members"][1]["email"],
         format!("hal{tag}@example.test")
     );
-    let hits = alice.get(&format!("/api/recipients?q=gina{tag}")).await;
+    let hits = bob.get(&format!("/api/recipients?q=gina{tag}")).await;
     assert_eq!(hits[0]["kind"], "contact");
 
-    // Bob sees none of it and can't change it.
+    // Alice sees none of it and can't change it.
     assert!(
-        bob.get("/api/groups")
+        alice
+            .get("/api/groups")
             .await
             .as_array()
             .unwrap()
             .iter()
             .all(|g| g["id"] != gid)
     );
-    let res = bob
+    let res = alice
         .req(
             "POST",
             &format!("/api/groups/{gid}/members"),
@@ -1312,17 +1313,19 @@ async fn organising_mail() {
         )
         .await;
     assert_eq!(res.status(), 404);
-    bob.req("DELETE", &format!("/api/groups/{gid}"), None).await;
+    alice
+        .req("DELETE", &format!("/api/groups/{gid}"), None)
+        .await;
     assert!(
-        bob.get(&format!("/api/recipients?q=team{tag}"))
+        alice
+            .get(&format!("/api/recipients?q=team{tag}"))
             .await
             .as_array()
             .unwrap()
             .is_empty()
     );
     assert!(
-        alice
-            .get("/api/groups")
+        bob.get("/api/groups")
             .await
             .as_array()
             .unwrap()
@@ -1331,10 +1334,9 @@ async fn organising_mail() {
     );
 
     // Deleting a contact takes it out of the group; deleting the group keeps the contacts.
-    alice
-        .req("DELETE", &format!("/api/contacts/{}", ids[0]), None)
+    bob.req("DELETE", &format!("/api/contacts/{}", ids[0]), None)
         .await;
-    let gs = alice.get("/api/groups").await;
+    let gs = bob.get("/api/groups").await;
     let g = gs
         .as_array()
         .unwrap()
@@ -1342,20 +1344,16 @@ async fn organising_mail() {
         .find(|g| g["id"] == gid)
         .unwrap();
     assert_eq!(g["members"], json!([ids[1]]));
-    alice
-        .req("DELETE", &format!("/api/groups/{gid}"), None)
-        .await;
+    bob.req("DELETE", &format!("/api/groups/{gid}"), None).await;
     assert!(
-        alice
-            .get("/api/contacts")
+        bob.get("/api/contacts")
             .await
             .as_array()
             .unwrap()
             .iter()
             .any(|c| c["id"] == ids[1])
     );
-    alice
-        .req("DELETE", &format!("/api/contacts/{}", ids[1]), None)
+    bob.req("DELETE", &format!("/api/contacts/{}", ids[1]), None)
         .await;
 }
 
