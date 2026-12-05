@@ -33,7 +33,8 @@ const until = async (fn, what, ms = 30000) => {
 const findIn = async (api, folder, subject) => (await api('GET', `/api/messages?folder=${encodeURIComponent(folder)}&q=${encodeURIComponent(subject)}`)).messages.find((m) => m.subject === subject);
 
 const browser = await launch();
-const ctx = await browser.newContext({ viewport: { width: 1400, height: 860 }, acceptDownloads: true });
+// A fixed zone, so the invitation (10:00 Asia/Ulaanbaatar) reads the same on any machine.
+const ctx = await browser.newContext({ viewport: { width: 1400, height: 860 }, acceptDownloads: true, timezoneId: 'Asia/Ulaanbaatar' });
 const b = await ctx.newPage();
 b.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
 // Playwright looking inside the sandboxed message frame (to check folded quotes) is refused
