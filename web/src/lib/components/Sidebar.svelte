@@ -396,7 +396,7 @@ async function logout() {
 	</div>
 
 	{#if quota}
-		<div class="quota" title="{quotaText}{used !== null ? ` (${Math.round(used)}%)` : ''}">
+		<a class="quota" href="/mail/settings?tab=storage" onclick={() => (app.drawer = false)} title="{quotaText}{used !== null ? ` (${Math.round(used)}%)` : ''}">
 			{#if used !== null}
 				<div
 					class="meter"
@@ -413,7 +413,7 @@ async function logout() {
 				</div>
 			{/if}
 			<span class="quota-text">{quotaText}</span>
-		</div>
+		</a>
 	{/if}
 
 	<div class="account">
@@ -603,12 +603,17 @@ async function logout() {
 		color: var(--text);
 	}
 	.quota {
+		text-decoration: none;
+		border-radius: var(--radius);
 		display: flex;
 		flex-direction: column;
 		gap: 5px;
 		padding: 4px 10px 2px;
 		font-size: 12px;
 		color: var(--text-soft);
+	}
+	a.quota:hover {
+		background: var(--bg-hover);
 	}
 	.meter {
 		height: 4px;

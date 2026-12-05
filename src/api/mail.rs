@@ -186,9 +186,21 @@ pub async fn thread(
     auth: Auth,
     Query(q): Query<ThreadQuery>,
 ) -> AppResult<Json<Thread>> {
-    let mut c = st.pool.get(&auth).await?;
-    ops::select(c.s(), &q.folder).await?;
-    let (raw, _) = ops::raw(c.s(), q.uid, true).await?;
+    Ok(Json(Thread {
+        items: thread_items(&st, &auth, &q.folder, q.uid).await?,
+    }))
+}
+
+/// The conversation `uid` belongs to (see `thread`), oldest first.
+async fn thread_items(
+    st: &AppState,
+    auth: &Auth,
+    folder: &str,
+    uid: u32,
+) -> AppResult<Vec<SearchHit>> {
+    let mut c = st.pool.get(auth).await?;
+    ops::select(c.s(), folder).await?;
+    let (raw, _) = ops::raw(c.s(), uid, true).await?;
     let (root, known) = {
         let m = mail_parser::MessageParser::new()
             .parse_headers(&raw)
@@ -196,15 +208,15 @@ pub async fn thread(
         let mut known: Vec<String> = mime::id_list(m.references());
         known.extend(mime::id_list(m.in_reply_to()));
         known.extend(m.message_id().map(str::to_owned));
-        (mime::thread_key(&m, q.uid), known)
+        (mime::thread_key(&m, uid), known)
     };
     if root.starts_with("uid:") {
         c.release();
-        return Ok(Json(Thread { items: vec![] })); // no Message-ID at all: nothing to match
+        return Ok(vec![]); // no Message-ID at all: nothing to match
     }
     let criteria = ops::thread_criteria(&root, &known)?;
     let sp = ops::specials(c.s()).await?;
-    let mut folders = vec![q.folder.clone()];
+    let mut folders = vec![folder.to_owned()];
     for f in [Some("INBOX"), sp.sent.as_deref()].into_iter().flatten() {
         if !folders.iter().any(|x| x == f) {
             folders.push(f.to_owned());
@@ -236,7 +248,85 @@ pub async fn thread(
     // Same second (fast exchanges, automated mail): fall back to thread depth.
     items.sort_by_key(|h| (at(h), h.message.depth));
     items.truncate(THREAD_LIMIT);
-    Ok(Json(Thread { items }))
+    Ok(items)
+}
+
+/// The whole conversation on one print page (just the message when it has none).
+pub async fn print_thread(
+    State(st): State<AppState>,
+    auth: Auth,
+    Query(q): Query<ThreadQuery>,
+) -> AppResult<Response> {
+    let items = thread_items(&st, &auth, &q.folder, q.uid).await?;
+    let mut raws = Vec::new();
+    {
+        let mut c = st.pool.get(&auth).await?;
+        if items.is_empty() {
+            ops::select(c.s(), &q.folder).await?;
+            raws.push(ops::raw(c.s(), q.uid, true).await?.0);
+        }
+        for h in items.iter().take(50) {
+            ops::select(c.s(), &h.folder).await?;
+            raws.push(ops::raw(c.s(), h.message.uid, true).await?.0);
+        }
+        c.release();
+    }
+    let doc = tokio::task::spawn_blocking(move || mime::print_conversation(&raws, false))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CONTENT_SECURITY_POLICY, PRINT_CSP.as_str())
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(doc))
+        .map_err(|e| anyhow::anyhow!(e))?)
+}
+
+/// Where the space goes: each folder's size and the largest messages anywhere.
+pub async fn storage(
+    State(st): State<AppState>,
+    auth: Auth,
+) -> AppResult<Json<crate::types::Storage>> {
+    use crate::types::FolderSize;
+    let mut c = st.pool.get(&auth).await?;
+    let quota = ops::quota(c.s()).await?;
+    let folders = ops::folders(c.s()).await?;
+    let mut sizes = Vec::new();
+    let mut largest: Vec<SearchHit> = Vec::new();
+    let big = ops::Order {
+        program: "SIZE",
+        reverse: true,
+    };
+    for f in folders.iter().filter(|f| f.selectable && f.total > 0) {
+        ops::select(c.s(), &f.path).await?;
+        let fetched: Vec<_> =
+            futures::TryStreamExt::try_collect(c.s().fetch("1:*", "(RFC822.SIZE)").await?).await?;
+        let bytes: u64 = fetched.iter().map(|x| u64::from(x.size.unwrap_or(0))).sum();
+        sizes.push(FolderSize {
+            path: f.path.clone(),
+            name: f.name.clone(),
+            messages: f.total,
+            bytes,
+        });
+        let uids = ops::sorted_uids(c.s(), &big, "LARGER 262144").await?;
+        let top: Vec<u32> = uids.iter().take(25).copied().collect();
+        for m in ops::summaries(c.s(), &top).await? {
+            largest.push(SearchHit {
+                folder: f.path.clone(),
+                message: m,
+            });
+        }
+    }
+    c.release();
+    sizes.sort_by_key(|f| std::cmp::Reverse(f.bytes));
+    largest.sort_by_key(|h| std::cmp::Reverse(h.message.size));
+    largest.truncate(50);
+    Ok(Json(crate::types::Storage {
+        quota,
+        folders: sizes,
+        largest,
+    }))
 }
 
 #[derive(Deserialize)]

@@ -401,6 +401,28 @@ pub const PRINT_SCRIPT: &str = "addEventListener('load',function(){print()})";
 /// A printable page: a header block (escaped) above the sanitized body. Served as its own
 /// document under a CSP that allows only `PRINT_SCRIPT`.
 pub fn print_document(raw: &[u8], allow_remote: bool) -> String {
+    let (subject, section) = print_section(raw, allow_remote);
+    print_page(&subject, &section)
+}
+
+/// Every message of a conversation on one page, oldest first, under one title.
+pub fn print_conversation(raws: &[Vec<u8>], allow_remote: bool) -> String {
+    let mut subject = String::new();
+    let mut body = String::new();
+    for (i, raw) in raws.iter().enumerate() {
+        let (s, section) = print_section(raw, allow_remote);
+        if i == 0 {
+            subject = s;
+        } else {
+            body.push_str("<hr class=\"wm-sep\">");
+        }
+        body.push_str(&section);
+    }
+    print_page(&subject, &body)
+}
+
+/// (subject, header table + sanitized body) of one message, for printing.
+fn print_section(raw: &[u8], allow_remote: bool) -> (String, String) {
     let d = detail("", 0, raw, Flags::default(), allow_remote);
     let list = |a: &[Address]| {
         a.iter()
@@ -441,20 +463,29 @@ pub fn print_document(raw: &[u8], allow_remote: bool) -> String {
             sanitize::escape(d.text.as_deref().unwrap_or(""))
         ),
     };
+    (
+        d.subject.clone(),
+        format!("<div class=\"wm-print\"><table>{header}</table></div>{body}"),
+    )
+}
+
+fn print_page(subject: &str, body: &str) -> String {
+    let subject = if subject.is_empty() {
+        "(no subject)"
+    } else {
+        subject
+    };
     let head = format!(
         "<title>{}</title><style>.wm-print{{border-bottom:1px solid #ccc;margin:0 0 16px;padding-bottom:8px}}\
-         .wm-print h1{{font-size:18px;margin:0 0 8px}}.wm-print th{{text-align:left;padding-right:12px;\
-         color:#666;font-weight:500;vertical-align:top}}</style><script>{PRINT_SCRIPT}</script>",
-        sanitize::escape(&d.subject)
+         h1.wm-title{{font-size:18px;margin:0 0 8px}}.wm-print th{{text-align:left;padding-right:12px;\
+         color:#666;font-weight:500;vertical-align:top}}hr.wm-sep{{margin:28px 0 18px;border:0;\
+         border-top:2px solid #999}}</style><script>{PRINT_SCRIPT}</script>",
+        sanitize::escape(subject)
     );
     sanitize::wrap(
         &format!(
-            "<div class=\"wm-print\"><h1>{}</h1><table>{header}</table></div>{body}",
-            sanitize::escape(if d.subject.is_empty() {
-                "(no subject)"
-            } else {
-                &d.subject
-            })
+            "<h1 class=\"wm-title\">{}</h1>{body}",
+            sanitize::escape(subject)
         ),
         &head,
     )

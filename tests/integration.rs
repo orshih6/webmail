@@ -1983,3 +1983,228 @@ async fn tools_and_account() {
     bob.req("DELETE", &format!("/api/contacts/{vid}"), None)
         .await;
 }
+
+/// Block sender and mute (Sieve, on arrival), templates, formatted signatures, storage and
+/// printing a conversation.
+#[tokio::test]
+async fn keeping_mail_tidy() {
+    if std::env::var("WEBMAIL_IT").as_deref() != Ok("1") {
+        eprintln!("skipped: set WEBMAIL_IT=1 with the dev stack running");
+        return;
+    }
+    let config = Config::from_env().unwrap();
+    let pool = db::connect(&config.database_url).await.unwrap();
+    let app = app(AppState::new(config, pool));
+    let tag: u32 = rand::random();
+    let alice = Client::login(&app, "alice@example.test", "alicepass")
+        .await
+        .unwrap();
+    let dave = Client::login(&app, "dave@example.test", "davepass")
+        .await
+        .unwrap();
+    let uid = |m: &Value| m["uid"].as_u64().unwrap();
+    // Dave's filters only: bob's and alice's are other suites'.
+    dave.post("/api/filters", json!({"filters": [], "vacation": {"enabled": false, "subject": "", "body": "", "start": null, "end": null, "zone": null, "days": null, "addresses": []}})).await;
+
+    // ---- Block: alice's next mail to dave lands in Junk; unblock undoes it.
+    let f = json_body(
+        dave.req(
+            "POST",
+            "/api/filters/block",
+            Some(json!({"value": "Alice@Example.test", "add": true})),
+        )
+        .await,
+    )
+    .await;
+    let blocked = &f["filters"][0];
+    assert_eq!(blocked["name"], "Blocked senders");
+    assert_eq!(
+        blocked["rules"][0],
+        json!({"field": "from", "op": "is", "value": "alice@example.test"})
+    );
+    alice
+        .post(
+            "/api/send",
+            compose("dave@example.test", &format!("blocked {tag}"), "spam?"),
+        )
+        .await;
+    let folders = dave.get("/api/folders").await;
+    let junk = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["special"] == "junk")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dave.wait_for(&junk, &format!("blocked {tag}")).await;
+    assert!(
+        dave.list("INBOX", &format!("blocked {tag}"))
+            .await
+            .is_empty()
+    );
+    let f = json_body(
+        dave.req(
+            "POST",
+            "/api/filters/block",
+            Some(json!({"value": "alice@example.test", "add": false})),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        f["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["name"] != "Blocked senders"),
+        "empty list removed"
+    );
+    let res = dave
+        .req(
+            "POST",
+            "/api/filters/block",
+            Some(json!({"value": "dave@example.test", "add": true})),
+        )
+        .await;
+    assert_eq!(res.status(), 400, "not yourself");
+
+    // ---- Mute: a reply to a muted conversation goes to Archive, not Inbox.
+    alice
+        .post(
+            "/api/send",
+            compose("dave@example.test", &format!("thread {tag}"), "first"),
+        )
+        .await;
+    let first = dave.wait_for("INBOX", &format!("thread {tag}")).await;
+    let root = first["thread_key"].as_str().unwrap().to_owned();
+    let f = json_body(
+        dave.req(
+            "POST",
+            "/api/filters/mute",
+            Some(json!({"value": root, "add": true})),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        f["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["name"] == "Muted conversations")
+    );
+    let sent = alice.wait_for("Sent", &format!("thread {tag}")).await;
+    let mut reply = compose("dave@example.test", &format!("Re: thread {tag}"), "second");
+    reply["in_reply_to"] = json!(sent["message_id"]);
+    reply["references"] = json!([sent["message_id"]]);
+    alice.post("/api/send", reply).await;
+    let folders = dave.get("/api/folders").await;
+    let archive = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["special"] == "archive")
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    dave.wait_for(&archive, &format!("Re: thread {tag}")).await;
+    assert!(
+        dave.list("INBOX", &format!("Re: thread {tag}"))
+            .await
+            .is_empty()
+    );
+    dave.req(
+        "POST",
+        "/api/filters/mute",
+        Some(json!({"value": root, "add": false})),
+    )
+    .await;
+    // Unmuted: the next reply is back in the Inbox.
+    let mut reply = compose("dave@example.test", &format!("Re: thread {tag}"), "third");
+    reply["in_reply_to"] = json!(sent["message_id"]);
+    reply["references"] = json!([sent["message_id"]]);
+    alice.post("/api/send", reply).await;
+    dave.wait_for("INBOX", &format!("Re: thread {tag}")).await;
+
+    // ---- Printing the conversation: its messages on one page.
+    let res = dave
+        .req(
+            "GET",
+            &format!("/api/thread/print?folder=INBOX&uid={}", uid(&first)),
+            None,
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    let page =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        page.contains("first") && page.contains("third") && page.contains("wm-sep"),
+        "{page}"
+    );
+
+    // ---- Templates: owner-scoped.
+    let list = json_body(dave.req("POST", "/api/templates", Some(json!({"id": null, "name": format!("Weekly {tag}"), "to": "team@example.test", "cc": "", "subject": "Weekly report", "text": "Done:\r\n- ", "html": null}))).await).await;
+    let t = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == format!("Weekly {tag}"))
+        .unwrap()
+        .clone();
+    assert_eq!(t["text"], "Done:\n- ");
+    let tid = t["id"].as_i64().unwrap();
+    assert!(
+        alice
+            .get("/api/templates")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["id"] != tid)
+    );
+    assert_eq!(
+        alice
+            .req("DELETE", &format!("/api/templates/{tid}"), None)
+            .await
+            .status(),
+        200
+    );
+    assert!(
+        dave.get("/api/templates")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["id"] == tid),
+        "alice can't delete it"
+    );
+    dave.req("DELETE", &format!("/api/templates/{tid}"), None)
+        .await;
+
+    // ---- Formatted signature: kept, sanitized.
+    let ids = json_body(dave.req("POST", "/api/identities", Some(json!({"id": null, "name": "Dave", "reply_to": "", "signature": "Dave", "signature_html": "<p><b>Dave</b> <a href=\"https://x.test\" onclick=\"evil()\">site</a><script>alert(1)</script></p>", "is_default": true}))).await).await;
+    let me = &ids[0];
+    let sig = me["signature_html"].as_str().unwrap();
+    assert!(
+        sig.contains("<b>Dave</b>") && sig.contains("https://x.test"),
+        "{sig}"
+    );
+    assert!(!sig.contains("script") && !sig.contains("onclick"), "{sig}");
+    dave.req("DELETE", &format!("/api/identities/{}", me["id"]), None)
+        .await;
+
+    // ---- Storage: every folder with mail has a size; the quota is there.
+    let s = dave.get("/api/storage").await;
+    assert!(
+        s["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "INBOX" && f["bytes"].as_u64().unwrap() > 0),
+        "{s}"
+    );
+    assert!(s["largest"].is_array());
+}

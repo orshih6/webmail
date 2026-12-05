@@ -403,6 +403,7 @@ fn rule_of(t: &Test) -> Option<FilterRule> {
                 ["to"] => RuleField::To,
                 ["cc"] => RuleField::Cc,
                 ["cc", "to"] => RuleField::Recipient,
+                ["in-reply-to", "references"] => RuleField::Thread,
                 _ => return None,
             };
             Some(FilterRule {
@@ -663,7 +664,14 @@ fn test_text(r: &FilterRule, req: &mut BTreeSet<String>) -> String {
         RuleOp::Over => return format!("size :over {}", r.value),
         RuleOp::Under => return format!("size :under {}", r.value),
     };
+    // "is" on an address field compares the address itself (a From header is usually
+    // "Name <addr>", which `header :is` would never equal).
+    let address_is = matches!(
+        r.field,
+        RuleField::From | RuleField::To | RuleField::Cc | RuleField::Recipient
+    ) && op == "is";
     let names: &[&str] = match r.field {
+        RuleField::Thread => &["references", "in-reply-to"],
         RuleField::Subject => &["subject"],
         RuleField::From => &["from"],
         RuleField::To => &["to"],
@@ -675,7 +683,8 @@ fn test_text(r: &FilterRule, req: &mut BTreeSet<String>) -> String {
         }
         RuleField::Size => unreachable!("validated: size takes over/under"),
     };
-    format!("{not}header :{op} {} {}", list(names), quote(&r.value))
+    let test = if address_is { "address" } else { "header" };
+    format!("{not}{test} :{op} {} {}", list(names), quote(&r.value))
 }
 
 fn block(name: &str, enabled: bool, test: &str, cmds: &[String]) -> String {

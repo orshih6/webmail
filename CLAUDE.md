@@ -73,6 +73,10 @@ result — CI fails if it is stale. Never edit those files by hand.
   the same flag, so nobody is asked twice.
 - **Quoted text folds with `<details>`** added after sanitizing (`sanitize::collapse_quotes`):
   it needs no script, so the message frame keeps its sandbox.
+- **Block and mute are Sieve filters** ("Blocked senders": `address :is "from"` → Junk;
+  "Muted conversations": References/In-Reply-To contains the root id → Archive), so they act
+  on arrival with the app closed and show up in Roundcube too. Keep those names: the UI
+  finds them by name.
 - **Contact groups** hold only the owner's saved contacts; membership changes check both
   the group and each contact against `owner`.
 - **Message HTML is hostile.** It is sanitized server-side (ammonia) *and* rendered only

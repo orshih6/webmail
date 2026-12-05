@@ -11,6 +11,7 @@ import type { MessageDetail } from '$lib/api/types/MessageDetail';
 import type { MessageRef } from '$lib/api/types/MessageRef';
 import type { Response } from '$lib/api/types/Response';
 import type { Scheduled } from '$lib/api/types/Scheduled';
+import type { Template } from '$lib/api/types/Template';
 import type { Upload } from '$lib/api/types/Upload';
 import Icon from '$lib/components/Icon.svelte';
 import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
@@ -98,17 +99,37 @@ function sigBlock(i: Identity | undefined) {
 	return `\n\n${/^--\s*\n/.test(sig) ? sig : `-- \n${sig}`}`;
 }
 
+/** The plain signature block as the rich editor holds it. */
+const asHtml = (b: string) => (b ? textToHtml(b.replace(/^\n\n/, '')).replace(/<br>$/, '') : '');
+
+/** In rich text: the formatted signature when the identity has one, else the plain one. */
+function richSig(i: Identity | undefined) {
+	const h = i?.signature_html.trim();
+	return h ? `<div class="wm-sig">-- <br>${h}</div>` : asHtml(sigBlock(i));
+}
+
+/** The signature now in the rich body (as markup), so it can be swapped. */
+let sigHtmlInBody = '';
+
+/** After the body became rich text: show the formatted signature instead of the plain one. */
+function upgradeSignature() {
+	const i = identities.find((x) => String(x.id ?? '') === identityId);
+	const plain = asHtml(sigInBody);
+	const formatted = richSig(i);
+	if (plain && html.includes(plain) && formatted !== plain) html = html.replace(plain, formatted);
+	sigHtmlInBody = html.includes(formatted) ? formatted : plain;
+}
+
 function setIdentity(id: string) {
 	identityId = id;
-	const next = sigBlock(identities.find((i) => String(i.id) === id));
+	const ident = identities.find((i) => String(i.id) === id);
+	const next = sigBlock(ident);
 	if (rich) {
-		// Same block, as the editor holds it.
-		const asHtml = (b: string) =>
-			b ? textToHtml(b.replace(/^\n\n/, '')).replace(/<br>$/, '') : '';
-		const was = asHtml(sigInBody);
-		const now = asHtml(next);
+		const was = sigHtmlInBody || asHtml(sigInBody);
+		const now = richSig(ident);
 		html =
 			was && html.includes(was) ? html.replace(was, now) : (now ? `<br><br>${now}` : '') + html;
+		sigHtmlInBody = now;
 	} else {
 		text = sigInBody && text.includes(sigInBody) ? text.replace(sigInBody, next) : next + text;
 	}
@@ -171,6 +192,7 @@ function toggleRich() {
 	} else {
 		html = textToHtml(text);
 		rich = true;
+		upgradeSignature();
 	}
 	dirty = true;
 }
@@ -261,6 +283,7 @@ $effect(() => {
 		if (mode !== 'draft' && app.prefs.compose_html) {
 			html = textToHtml(text);
 			rich = true;
+			upgradeSignature();
 		}
 		if (rich) rehostDataImages().catch(fail);
 		// A message that never reached the server last time? Offer it back.
@@ -465,16 +488,64 @@ function insertResponse(r: Response) {
 	text = el.value;
 }
 
+// ---- Templates: whole messages to start from ------------------------------------------------
+let templates = $state<Template[]>([]);
+$effect(() => {
+	api<Template[]>('GET', '/templates')
+		.then((t) => (templates = t))
+		.catch(() => {});
+});
+
+/** Fills what is still empty (To, Cc, subject) and puts the body where the cursor is. */
+function useTemplate(t: Template) {
+	if (!to.trim()) to = t.to;
+	if (!cc.trim() && t.cc) {
+		cc = t.cc;
+		showCc = true;
+	}
+	if (!subject.trim()) subject = t.subject;
+	insertResponse({ id: t.id, name: t.name, text: t.text });
+}
+
+async function saveTemplate() {
+	const name = prompt('Template name', subject || 'New template');
+	if (!name?.trim()) return;
+	try {
+		templates = await api<Template[]>('POST', '/templates', {
+			id: null,
+			name,
+			to,
+			cc,
+			subject,
+			text: rich ? (editor?.text() ?? '') : text,
+			html: rich ? html : null
+		});
+		toast(`Saved as template “${name}”`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
 const responseItems = $derived<MenuItem[]>([
 	...(responses.length
 		? [
 				{ heading: 'Insert a saved reply' } as MenuItem,
 				...responses.map((r) => ({ label: r.name, run: () => insertResponse(r) }))
 			]
-		: [{ heading: 'No saved replies yet' } as MenuItem]),
+		: []),
+	...(templates.length
+		? [
+				{ heading: 'Use a template' } as MenuItem,
+				...templates.map((t) => ({ label: t.name, run: () => useTemplate(t) }))
+			]
+		: []),
+	...(!responses.length && !templates.length
+		? [{ heading: 'No saved replies or templates yet' } as MenuItem]
+		: []),
 	'separator',
+	{ label: 'Save this message as a template…', run: saveTemplate },
 	{
-		label: 'Manage saved replies…',
+		label: 'Manage saved replies and templates…',
 		run: () => window.open('/mail/settings?tab=responses', '_blank', 'noopener')
 	}
 ]);
@@ -539,8 +610,31 @@ function pickedLater(e: SubmitEvent) {
 	sendLater(at);
 }
 
-async function send() {
+// ---- Forgot the attachment? ---------------------------------------------------------------
+/** Words that promise an attachment (English and Mongolian), as Roundcube's
+ *  attachment_reminder looks for. Quoted lines and the signature don't count. */
+const ATTACH_WORDS =
+	/\b(attach(ed|ing|ment|ments)?|enclosed|see the file|find the file|cv|resume)\b|хавср|хавсарг|файл(ыг)? явуул/i;
+let remind = $state(false);
+
+function promisesAttachment() {
+	const body = rich ? (editor?.text() ?? '') : text;
+	const own = body
+		.split('\n')
+		.filter((l) => !/^\s*>/.test(l))
+		.join('\n')
+		.split(/\n-- ?\n/)[0];
+	return ATTACH_WORDS.test(`${subject}\n${own}`);
+}
+
+async function send(anyway = false) {
 	if (sending) return;
+	const hasFiles = uploads.length + kept.length + attach.length > 0;
+	if (!anyway && !hasFiles && promisesAttachment()) {
+		remind = true;
+		return;
+	}
+	remind = false;
 	if (!to.trim() && !cc.trim() && !bcc.trim()) {
 		toast('Add at least one recipient', 'error');
 		toEl?.focus();
@@ -812,9 +906,29 @@ const title = $derived(
 			</form>
 		{/if}
 
+		{#if remind}
+			<div class="remind" role="alert">
+				<Icon name="clip" size={16} />
+				<span>It mentions an attachment, but nothing is attached.</span>
+				<label class="btn small-btn">
+					Attach a file
+					<input
+						type="file"
+						multiple
+						class="sr-only"
+						onchange={(e) => {
+							remind = false;
+							addFiles(e.currentTarget.files);
+						}}
+					/>
+				</label>
+				<button class="btn small-btn" onclick={() => send(true)}>Send anyway</button>
+			</div>
+		{/if}
+
 		<div class="actions">
 			<span class="send-group">
-				<button class="btn primary send" onclick={send} disabled={sending || uploading > 0}>
+				<button class="btn primary send" onclick={() => send()} disabled={sending || uploading > 0}>
 					{#if sending}<Spinner />{:else}<Icon name="send" size={16} />{/if}
 					{sending ? 'Sending…' : 'Send'}
 				</button>
@@ -1022,6 +1136,25 @@ const title = $derived(
 	.send-group:has(.later) .send {
 		border-top-right-radius: 0;
 		border-bottom-right-radius: 0;
+	}
+	.remind {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px 10px;
+		padding: 10px 18px;
+		border-top: 1px solid var(--border);
+		background: var(--accent-soft);
+		font-size: 13.5px;
+	}
+	.remind span {
+		flex: 1 1 220px;
+	}
+	.small-btn {
+		height: 30px;
+		padding: 0 12px;
+		font-size: 13px;
+		cursor: pointer;
 	}
 	.prio {
 		height: 32px;

@@ -424,6 +424,8 @@ pub struct Identity {
     pub name: String,
     pub reply_to: String,
     pub signature: String,
+    /// Formatted signature (sanitized HTML) for rich-text messages; empty = the plain one.
+    pub signature_html: String,
     pub is_default: bool,
 }
 
@@ -435,7 +437,56 @@ pub struct IdentityInput {
     pub name: String,
     pub reply_to: String,
     pub signature: String,
+    #[serde(default)]
+    pub signature_html: String,
     pub is_default: bool,
+}
+
+/// A whole message to start from.
+#[derive(Serialize, TS, Clone, Debug)]
+#[ts(export)]
+pub struct Template {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub text: String,
+    /// Rich-text body, when it was written in rich text.
+    pub html: Option<String>,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct TemplateInput {
+    #[ts(type = "number | null")]
+    pub id: Option<i64>,
+    pub name: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub text: String,
+    pub html: Option<String>,
+}
+
+#[derive(Serialize, TS, Debug)]
+#[ts(export)]
+pub struct FolderSize {
+    pub path: String,
+    pub name: String,
+    pub messages: u32,
+    #[ts(type = "number")]
+    pub bytes: u64,
+}
+
+/// Where the space goes: each folder, and the largest messages anywhere.
+#[derive(Serialize, TS, Debug)]
+#[ts(export)]
+pub struct Storage {
+    pub quota: Option<Quota>,
+    pub folders: Vec<FolderSize>,
+    pub largest: Vec<SearchHit>,
 }
 
 #[derive(Serialize, TS, Clone, Debug)]
@@ -532,6 +583,8 @@ pub enum RuleField {
     Body,
     /// Message size; the value is a number with an optional K, M or G.
     Size,
+    /// The conversation: References or In-Reply-To mention this Message-ID.
+    Thread,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]

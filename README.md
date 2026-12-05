@@ -38,7 +38,8 @@ It has no user database of its own — people sign in with their mail account.
   ManageSieve. Stored in Roundcube's format, so filters made in either client are the
   same filters; rules written by other programs are kept untouched.
 - **Writing** — plain text or rich text (formatting, links, pasted images sent inline),
-  **undo send**, **send later** (the server sends it even with the app closed), **saved
+  **undo send**, a "forgot the attachment?" check, **templates**, formatted signatures,
+  **send later** (the server sends it even with the app closed), **saved
   replies**, read receipts, priority, forward inline or **as attachment**, redirect,
   attachments up to 25 MB, drafts that autosave, reply/reply-all/forward, identities with
   signatures, address book with **groups** and autocomplete (a group expands to its
@@ -50,6 +51,9 @@ It has no user database of its own — people sign in with their mail account.
   as an event with Yes / Maybe / No (iMIP replies) and Add to calendar, read-receipt
   requests answered or declined once, **snooze** (back in Inbox, unread, at the time you
   pick), one-click **unsubscribe** from mailing lists, PDFs open in the browser's viewer.
+- **Tidy inbox** — **block a sender** and **mute a conversation** (server-side filters, so
+  they work with the app closed), storage page with folder sizes and the largest messages,
+  print a whole conversation, `?` for every shortcut.
 - **Organising** — five colour **labels** (Thunderbird's), search operators (`from:`
   `has:attachment` `after:` `larger:` `label:`…) and a search form, "filter messages like
   this", hide folders from the list, **import / export** (.eml, mbox, zip; contacts as vCard).

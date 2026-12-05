@@ -3,6 +3,7 @@ import { SvelteSet } from 'svelte/reactivity';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { api, qs } from '$lib/api/client';
+import type { Filters } from '$lib/api/types/Filters';
 import type { FlagName } from '$lib/api/types/FlagName';
 import type { MessageDetail } from '$lib/api/types/MessageDetail';
 import type { MessagePage } from '$lib/api/types/MessagePage';
@@ -21,6 +22,7 @@ import Skeleton from '$lib/components/Skeleton.svelte';
 import { display, shortDate } from '$lib/format';
 import { allLabels, labelsOf } from '$lib/labels';
 import { laterOptions, when } from '$lib/later';
+import { SHORTCUTS } from '$lib/shortcuts';
 import { app, brand, fail, pageTitle, specialPath, toast, undoToast } from '$lib/state.svelte';
 
 // ---- URL is the source of truth: f=folder, m=open uid, q=search, p=page ----------------
@@ -455,6 +457,94 @@ const forwardItems: MenuItem[] = [
 	{ label: 'Redirect…', run: () => (redirecting = '') }
 ];
 
+// ---- Block and mute (server-side filters, so they work with webmail closed) ------------------
+let muted = $state<Set<string>>(new Set());
+let blocked = $state<Set<string>>(new Set());
+function readLists(f: Filters) {
+	const values = (name: string) =>
+		new Set(
+			f.filters
+				.find((x) => x.name === name)
+				?.rules.map((r) => r.value.replace(/^<|>$/g, '').toLowerCase()) ?? []
+		);
+	muted = values('Muted conversations');
+	blocked = values('Blocked senders');
+}
+$effect(() => {
+	if (!brand.filters || !app.email) return;
+	api<Filters>('GET', '/filters')
+		.then(readLists)
+		.catch(() => {});
+});
+const isMuted = $derived.by(() => {
+	const row = list?.messages.find((m) => m.uid === openUid);
+	return !!row && muted.has(row.thread_key.toLowerCase());
+});
+
+async function block() {
+	const from = openRow?.from;
+	if (!from) return;
+	const who = display(from);
+	if (!confirm(`Block ${who}? Their new mail will go straight to Junk.`)) return;
+	try {
+		readLists(await api<Filters>('POST', '/filters/block', { value: from.email, add: true }));
+		if (!inJunk) remove('junk');
+		toast(`${who} is blocked. Unblock in Settings → Filters.`, 'info', {
+			label: 'Undo',
+			run: async () => {
+				try {
+					readLists(
+						await api<Filters>('POST', '/filters/block', { value: from.email, add: false })
+					);
+					toast('Unblocked');
+				} catch (e) {
+					fail(e);
+				}
+			}
+		});
+	} catch (e) {
+		fail(e);
+	}
+}
+
+async function unblock() {
+	const from = openRow?.from;
+	if (!from) return;
+	try {
+		readLists(await api<Filters>('POST', '/filters/block', { value: from.email, add: false }));
+		toast(`${display(from)} is no longer blocked`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
+/** Mute: later replies skip the Inbox (a filter files them in Archive); what is here now
+ *  is archived too. Unmute removes the filter rule. */
+async function toggleMute() {
+	if (!openRow || !brand.filters) return;
+	const root = openRow.thread_key;
+	const on = !isMuted;
+	try {
+		readLists(await api<Filters>('POST', '/filters/mute', { value: root, add: on }));
+		if (on) {
+			const here = (list?.messages ?? []).filter((m) => m.thread_key === root).map((m) => m.uid);
+			if (current?.special === 'inbox' && here.length) {
+				selected.clear();
+				for (const u of here) selected.add(u);
+				await remove('archive');
+			}
+			toast('Conversation muted: new replies skip the Inbox (they go to Archive).');
+		} else {
+			toast('Conversation unmuted');
+		}
+	} catch (e) {
+		fail(e);
+	}
+}
+
+// ---- Keyboard shortcut help ------------------------------------------------------------------
+let help = $state(false);
+
 // ---- Search options -----------------------------------------------------------------------
 let advanced = $state(false);
 let adv = $state({
@@ -623,13 +713,15 @@ function onkey(e: KeyboardEvent) {
 		Delete: () => remove('delete'),
 		'!': () => remove(inJunk ? 'notjunk' : 'junk'),
 		e: () => !inArchive && remove('archive'),
+		m: () => toggleMute(),
+		'?': () => (help = true),
 		b: () => {
 			if (!brand.scheduling) return;
 			if (inSnoozed) remove('unsnooze');
 			else document.querySelector<HTMLButtonElement>('.snooze .trigger')?.click();
 		},
 		'/': () => searchEl?.focus(),
-		Escape: () => (selected.size ? selected.clear() : nav({ m: null }))
+		Escape: () => (help ? (help = false) : selected.size ? selected.clear() : nav({ m: null }))
 	};
 	const act = actions[e.key];
 	if (act) {
@@ -640,6 +732,25 @@ function onkey(e: KeyboardEvent) {
 </script>
 
 <svelte:window onkeydown={onkey} />
+
+{#if help}
+	<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+	<div class="help-scrim" onclick={() => (help = false)}>
+		<div class="help" role="dialog" tabindex="-1" aria-modal="true" aria-label="Keyboard shortcuts" onclick={(e) => e.stopPropagation()}>
+			<div class="help-head">
+				<h2>Keyboard shortcuts</h2>
+				<!-- svelte-ignore a11y_autofocus -->
+				<button class="icon-btn" aria-label="Close" autofocus onclick={() => (help = false)}><Icon name="x" /></button>
+			</div>
+			<dl>
+				{#each SHORTCUTS as [k, what] (k)}
+					<dt><kbd>{k}</kbd></dt>
+					<dd>{what}</dd>
+				{/each}
+			</dl>
+		</div>
+	</div>
+{/if}
 <svelte:head><title>{pageTitle(`${current?.name ?? 'Mail'}${current?.unread ? ` (${current.unread})` : ''}`)}</title></svelte:head>
 
 <div class="mail" class:reading={openUid !== null}>
@@ -949,9 +1060,18 @@ function onkey(e: KeyboardEvent) {
 						{ label: 'Print', run: () => window.open(messageUrl('print'), '_blank', 'noopener') },
 						{ label: 'View source', run: () => window.open(messageUrl('raw'), '_blank', 'noopener') },
 						{ label: 'Download (.eml)', run: () => (location.href = messageUrl('raw', { download: 1 })) },
+						{ label: 'Print conversation', run: () => window.open(`/api/thread/print?${qs({ folder, uid: openUid })}`, '_blank', 'noopener') },
 						'separator',
 						{ label: 'Redirect…', run: () => (redirecting = '') },
-						...(brand.filters ? [{ label: 'Filter messages like this…', run: filterLike }] : [])
+						...(brand.filters
+							? [
+									{ label: isMuted ? 'Unmute conversation (m)' : 'Mute conversation (m)', run: toggleMute },
+									openRow?.from && blocked.has(openRow.from.email.toLowerCase())
+										? { label: `Unblock ${display(openRow.from)}`, run: unblock }
+										: { label: `Block ${openRow?.from ? display(openRow.from) : 'sender'}…`, run: block, danger: true },
+									{ label: 'Filter messages like this…', run: filterLike }
+								]
+							: [])
 					]}
 				>
 					{#snippet trigger()}<Icon name="more" />{/snippet}
@@ -984,6 +1104,12 @@ function onkey(e: KeyboardEvent) {
 							><span class="dot" style:background={l.color}></span>{l.name}</a
 						>
 					{/each}
+				</div>
+			{/if}
+			{#if isMuted}
+				<div class="snoozed-note">
+					<Icon name="bell" size={15} /> This conversation is muted: new replies skip your Inbox.
+					<button class="link" onclick={toggleMute}>Unmute</button>
 				</div>
 			{/if}
 			{#if inSnoozed && snoozedUntil[openUid]}
@@ -1083,6 +1209,52 @@ function onkey(e: KeyboardEvent) {
 	.icon-btn.on,
 	.sort.on :global(.trigger) {
 		color: var(--accent);
+	}
+	.help-scrim {
+		position: fixed;
+		inset: 0;
+		z-index: 100;
+		display: grid;
+		place-items: center;
+		padding: 16px;
+		background: rgb(0 0 0 / 0.4);
+	}
+	.help {
+		width: min(520px, 100%);
+		max-height: calc(100vh - 32px);
+		overflow-y: auto;
+		padding: 18px 22px;
+		border-radius: 12px;
+		background: var(--bg);
+		box-shadow: var(--shadow);
+	}
+	.help-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		margin-bottom: 10px;
+	}
+	.help h2 {
+		margin: 0;
+		font-size: 16px;
+	}
+	.help dl {
+		display: grid;
+		grid-template-columns: max-content 1fr;
+		gap: 8px 16px;
+		margin: 0;
+	}
+	.help dt,
+	.help dd {
+		margin: 0;
+	}
+	.help kbd {
+		padding: 1px 7px;
+		border: 1px solid var(--border);
+		border-bottom-width: 2px;
+		border-radius: 6px;
+		background: var(--bg-soft);
+		font: 12.5px var(--mono);
 	}
 	.dot {
 		display: inline-block;

@@ -8,4 +8,8 @@ id: number | null,
 /**
  * Always the login address.
  */
-email: string, name: string, reply_to: string, signature: string, is_default: boolean, };
+email: string, name: string, reply_to: string, signature: string, 
+/**
+ * Formatted signature (sanitized HTML) for rich-text messages; empty = the plain one.
+ */
+signature_html: string, is_default: boolean, };

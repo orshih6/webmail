@@ -12,7 +12,7 @@ use crate::{
     settings,
     types::{
         Contact, ContactGroup, ContactGroupInput, ContactInput, GroupMembersRequest, Identity,
-        IdentityInput, Prefs, Response, ResponseInput, Suggestion,
+        IdentityInput, Prefs, Response, ResponseInput, Suggestion, Template, TemplateInput,
     },
 };
 
@@ -152,5 +152,29 @@ pub async fn delete_response(
 ) -> AppResult<Json<Vec<Response>>> {
     Ok(Json(
         settings::delete_response(&st.db, &auth.email, id).await?,
+    ))
+}
+
+pub async fn templates(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Template>>> {
+    Ok(Json(settings::templates(&st.db, &auth.email).await?))
+}
+
+pub async fn save_template(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(t): Json<TemplateInput>,
+) -> AppResult<Json<Vec<Template>>> {
+    Ok(Json(
+        settings::save_template(&st.db, &auth.email, &t).await?,
+    ))
+}
+
+pub async fn delete_template(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Vec<Template>>> {
+    Ok(Json(
+        settings::delete_template(&st.db, &auth.email, id).await?,
     ))
 }

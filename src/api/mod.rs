@@ -64,6 +64,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/messages/notjunk", post(mail::not_junk))
         .route("/messages/archive", post(mail::archive))
         .route("/filters", get(filters::get).post(filters::save))
+        .route("/filters/block", post(filters::block))
+        .route("/filters/mute", post(filters::mute))
         .route("/messages/snooze", post(schedule::snooze))
         .route("/messages/unsnooze", post(schedule::unsnooze))
         .route("/messages/receipt", post(mail::receipt))
@@ -92,6 +94,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/message/attachments.zip", get(mail::zip))
         .route("/message/invite.ics", get(mail::invite_ics))
         .route("/messages/export", get(tools::export_messages))
+        .route("/thread/print", get(mail::print_thread))
+        .route("/storage", get(mail::storage))
         .route(
             "/messages/import",
             post(tools::import_messages).layer(DefaultBodyLimit::max(50 * 1024 * 1024 + 64 * 1024)),
@@ -135,6 +139,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(settings::responses).post(settings::save_response),
         )
         .route("/responses/{id}", delete(settings::delete_response))
+        .route(
+            "/templates",
+            get(settings::templates).post(settings::save_template),
+        )
+        .route("/templates/{id}", delete(settings::delete_template))
         .route("/groups", get(settings::groups).post(settings::save_group))
         .route("/groups/{id}", delete(settings::delete_group))
         .route("/groups/{id}/members", post(settings::group_members))

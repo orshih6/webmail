@@ -13,13 +13,17 @@ import type { IdentityInput } from '$lib/api/types/IdentityInput';
 import type { Prefs } from '$lib/api/types/Prefs';
 import type { Response } from '$lib/api/types/Response';
 import type { ResponseInput } from '$lib/api/types/ResponseInput';
+import type { Storage } from '$lib/api/types/Storage';
+import type { Template } from '$lib/api/types/Template';
 import type { Vacation } from '$lib/api/types/Vacation';
 import Icon from '$lib/components/Icon.svelte';
 import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
+import RichEditor from '$lib/components/RichEditor.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
-import { full } from '$lib/format';
+import { full, size } from '$lib/format';
 import { allLabels } from '$lib/labels';
 import { askPermission, permission, test as testAlert } from '$lib/notify';
+import { SHORTCUTS } from '$lib/shortcuts';
 import { app, applyTheme, brand, fail, pageTitle, toast } from '$lib/state.svelte';
 
 type Tab =
@@ -30,6 +34,7 @@ type Tab =
 	| 'responses'
 	| 'contacts'
 	| 'folders'
+	| 'storage'
 	| 'password'
 	| 'about';
 const tab = $derived((page.url.searchParams.get('tab') ?? 'general') as Tab);
@@ -44,6 +49,7 @@ const tabs = $derived<[Tab, string][]>([
 		: []),
 	['identities', 'Identities'],
 	['folders', 'Folders'],
+	['storage', 'Storage'],
 	['responses', 'Saved replies'],
 	['contacts', 'Contacts'],
 	...(brand.password_change ? ([['password', 'Password']] as [Tab, string][]) : []),
@@ -393,14 +399,35 @@ function edit(i?: Identity) {
 				name: i.name,
 				reply_to: i.reply_to,
 				signature: i.signature,
+				signature_html: i.signature_html,
 				is_default: i.is_default
 			}
-		: { id: null, name: '', reply_to: '', signature: '', is_default: false };
+		: { id: null, name: '', reply_to: '', signature: '', signature_html: '', is_default: false };
+	formatted = !!i?.signature_html;
+}
+
+/** Edit the formatted (rich-text) signature instead of the plain one. */
+let formatted = $state(false);
+
+/** A picture pasted into a signature is kept inside it (a data: URL), up to 200 KB. */
+async function signatureImage(file: File) {
+	if (file.size > 200 * 1024) {
+		toast('Pictures in a signature can be up to 200 KB', 'error');
+		return null;
+	}
+	const url = await new Promise<string>((ok, err) => {
+		const r = new FileReader();
+		r.onload = () => ok(String(r.result));
+		r.onerror = err;
+		r.readAsDataURL(file);
+	});
+	return { id: 'sig', url };
 }
 
 async function saveIdentity(e: SubmitEvent) {
 	e.preventDefault();
 	if (!editing) return;
+	if (!formatted) editing.signature_html = '';
 	try {
 		identities = await api<Identity[]>('POST', '/identities', editing);
 		editing = null;
@@ -428,26 +455,7 @@ let editingContact = $state<number | null>(null);
 let editName = $state('');
 let editEmail = $state('');
 
-const shortcuts: [string, string][] = [
-	['c', 'Compose'],
-	['j / ↓', 'Next message'],
-	['k / ↑', 'Previous message'],
-	['r', 'Reply'],
-	['a', 'Reply all'],
-	['f', 'Forward'],
-	['s', 'Star / unstar'],
-	['u', 'Mark unread and close'],
-	['x', 'Select'],
-	['#  or  Delete', 'Delete'],
-	['e', 'Archive'],
-	['b', 'Snooze (in Snoozed: unsnooze)'],
-	['!', 'Junk (in Junk: not junk)'],
-	['/', 'Search'],
-	['Esc', 'Close / clear selection'],
-	['⌘/Ctrl + Enter', 'Send (while writing)'],
-	['⌘/Ctrl + S', 'Save draft (while writing)'],
-	['⌘/Ctrl + K', 'Insert link (rich text)']
-];
+const shortcuts = SHORTCUTS;
 
 // ---- Contact groups -----------------------------------------------------------------------
 let groups = $state<ContactGroup[]>([]);
@@ -643,6 +651,49 @@ async function importVcards(files: FileList | null) {
 	}
 }
 
+// ---- Templates (made from compose: "Save this message as a template") ----------------------
+let templates = $state<Template[]>([]);
+async function loadTemplates() {
+	try {
+		templates = await api<Template[]>('GET', '/templates');
+	} catch (e) {
+		fail(e);
+	}
+}
+async function deleteTemplate(t: Template) {
+	if (!confirm(`Delete the template “${t.name}”?`)) return;
+	try {
+		templates = await api<Template[]>('DELETE', `/templates/${t.id}`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
+// ---- Storage: what takes the space ----------------------------------------------------------
+let storage = $state<Storage | null>(null);
+let storageBusy = $state(false);
+async function loadStorage() {
+	storageBusy = true;
+	try {
+		storage = await api<Storage>('GET', '/storage');
+	} catch (e) {
+		fail(e);
+	} finally {
+		storageBusy = false;
+	}
+}
+async function deleteBig(folder: string, uid: number) {
+	try {
+		await api('POST', '/messages/delete', { folder, uids: [uid] });
+		toast('Moved to Trash. Empty Trash to free the space.');
+		app.changed++;
+		await loadStorage();
+	} catch (e) {
+		fail(e);
+	}
+}
+const folderLabel = (path: string) => app.folders.find((f) => f.path === path)?.name ?? path;
+
 // ---- Labels -------------------------------------------------------------------------------
 function renameLabel(i: number, name: string) {
 	const labels = [...app.prefs.labels];
@@ -665,7 +716,11 @@ $effect(() => {
 
 $effect(() => {
 	if (tab === 'identities') loadIdentities();
-	if (tab === 'responses') loadResponses();
+	if (tab === 'responses') {
+		loadResponses();
+		loadTemplates();
+	}
+	if (tab === 'storage') loadStorage();
 	if (tab === 'contacts') {
 		loadContacts();
 		loadGroups();
@@ -974,6 +1029,23 @@ $effect(() => {
 			{:else}
 				<button class="btn" onclick={() => (editingResponse = { id: null, name: '', text: '' })}>+ New saved reply</button>
 			{/if}
+			<div class="group templates">
+				<h2>Templates</h2>
+				<p class="hint">Whole messages to start from: recipients, subject and text. Make one while writing, with “Save this message as a template” in the saved-replies menu.</p>
+				<ul class="cards">
+					{#each templates as t (t.id)}
+						<li>
+							<div class="card-main">
+								<strong>{t.name}</strong>
+								<div class="sub">{[t.to && `To ${t.to}`, t.subject && `“${t.subject}”`].filter(Boolean).join(' · ') || 'No recipients or subject'}</div>
+							</div>
+							<button class="icon-btn" aria-label="Delete template {t.name}" onclick={() => deleteTemplate(t)}><Icon name="trash" /></button>
+						</li>
+					{:else}
+						<li class="empty">No templates yet.</li>
+					{/each}
+				</ul>
+			</div>
 		{:else if tab === 'folders'}
 			<p class="hint">Choose which folders the folder list shows. Hidden folders keep their mail and stay searchable.</p>
 			<ul class="cards folders">
@@ -988,6 +1060,51 @@ $effect(() => {
 					</li>
 				{/each}
 			</ul>
+		{:else if tab === 'storage'}
+			{#if !storage}
+				<div aria-busy="true"><Skeleton kind="lines" count={4} /></div>
+			{:else}
+				{#if storage.quota}
+					{@const q = storage.quota}
+					<div class="group">
+						<h2>Used</h2>
+						<p class="big-used">{size(q.used)}{q.limit ? ` of ${size(q.limit)}` : ''}</p>
+						{#if q.limit}<div class="meter"><span style:width="{Math.min(100, (q.used / q.limit) * 100)}%"></span></div>{/if}
+					</div>
+				{/if}
+				<div class="group">
+					<h2>Folders</h2>
+					<ul class="sizes">
+						{#each storage.folders as f (f.path)}
+							<li>
+								<a href="/mail?{qs({ f: f.path })}">{f.name}</a>
+								<span class="sub">{f.messages} messages</span>
+								<span class="bar"><span style:width="{storage.folders[0]?.bytes ? (f.bytes / storage.folders[0].bytes) * 100 : 0}%"></span></span>
+								<strong>{size(f.bytes)}</strong>
+							</li>
+						{/each}
+					</ul>
+				</div>
+				<div class="group">
+					<h2>Largest messages</h2>
+					{#if !storage.largest.length}
+						<p class="hint">Nothing over 256 KB.</p>
+					{:else}
+						<ul class="cards big">
+							{#each storage.largest as h (`${h.folder}/${h.message.uid}`)}
+								<li>
+									<div class="card-main">
+										<a href="/mail?{qs({ f: h.folder, m: h.message.uid })}"><strong>{h.message.subject || '(no subject)'}</strong></a>
+										<div class="sub">{h.message.from?.name || h.message.from?.email || ''} · {folderLabel(h.folder)}</div>
+									</div>
+									<strong class="msize">{size(h.message.size)}</strong>
+									<button class="icon-btn" aria-label="Delete {h.message.subject}" disabled={storageBusy} onclick={() => deleteBig(h.folder, h.message.uid)}><Icon name="trash" /></button>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+			{/if}
 		{:else if tab === 'password'}
 			<p class="hint">Changes the password of <strong>{app.email}</strong> on the mail server, for every app you read mail with.</p>
 			<form class="editor" onsubmit={changePassword}>
@@ -1023,7 +1140,22 @@ $effect(() => {
 					<h2>{editing.id === null ? 'New identity' : 'Edit identity'}</h2>
 					<label><span>Your name</span><input class="field" bind:value={editing.name} placeholder="Alice Smith" /></label>
 					<label><span>Reply-To (optional)</span><input class="field" type="email" bind:value={editing.reply_to} placeholder="replies@example.com" /></label>
-					<label><span>Signature</span><textarea class="field" rows="4" bind:value={editing.signature}></textarea></label>
+					<label class="line"
+						><input type="checkbox" bind:checked={formatted} />
+						<span>Formatted signature (bold, colours, links, a logo) for rich-text messages</span></label
+					>
+					{#if formatted}
+						<div class="sig-editor" aria-label="Formatted signature">
+							<RichEditor bind:html={editing.signature_html} onimage={signatureImage} />
+						</div>
+					{/if}
+					<label
+						><span>{formatted ? 'Plain-text signature (for plain messages)' : 'Signature'}</span><textarea
+							class="field"
+							rows="4"
+							bind:value={editing.signature}
+						></textarea></label
+					>
 					<label class="line"><input type="checkbox" bind:checked={editing.is_default} /> <span>Use by default</span></label>
 					<div class="row-actions">
 						<button class="btn primary" type="submit">Save</button>
@@ -1360,6 +1492,74 @@ $effect(() => {
 	.empty {
 		color: var(--text-faint);
 		border: 0 !important;
+	}
+	.sig-editor {
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		background: var(--bg);
+		min-height: 140px;
+		display: flex;
+	}
+	.big-used {
+		margin: 0 0 8px;
+		font-size: 20px;
+		font-weight: 700;
+	}
+	.meter {
+		height: 8px;
+		border-radius: 4px;
+		background: var(--border);
+		overflow: hidden;
+		max-width: 420px;
+	}
+	.meter span {
+		display: block;
+		height: 100%;
+		background: var(--accent);
+	}
+	.sizes {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+	.sizes li {
+		display: grid;
+		grid-template-columns: minmax(90px, 1fr) auto minmax(60px, 2fr) 80px;
+		align-items: center;
+		gap: 10px;
+		padding: 7px 0;
+		border-bottom: 1px solid var(--border);
+	}
+	.sizes a {
+		color: var(--text);
+		text-decoration: none;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.sizes .bar {
+		display: block;
+		height: 6px;
+		border-radius: 3px;
+		background: var(--bg-active);
+		overflow: hidden;
+	}
+	.sizes .bar span {
+		display: block;
+		height: 100%;
+		background: var(--accent);
+	}
+	.sizes strong,
+	.msize {
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+	.big .card-main a {
+		color: var(--text);
+		text-decoration: none;
+	}
+	.templates {
+		margin-top: 28px;
 	}
 	.label-names {
 		display: grid;

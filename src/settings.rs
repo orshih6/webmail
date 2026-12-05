@@ -9,7 +9,7 @@ use crate::{
     error::{AppError, AppResult},
     types::{
         Address, Contact, ContactGroup, ContactGroupInput, ContactInput, Identity, IdentityInput,
-        Prefs, Response, ResponseInput, Suggestion,
+        Prefs, Response, ResponseInput, Suggestion, Template, TemplateInput,
     },
 };
 
@@ -63,7 +63,7 @@ pub async fn save_prefs(db: &PgPool, owner: &str, p: &Prefs) -> AppResult<Prefs>
     Ok(p)
 }
 
-type IdentityRow = (i64, String, String, String, bool);
+type IdentityRow = (i64, String, String, String, bool, String);
 
 fn identity(owner: &str, r: IdentityRow) -> Identity {
     Identity {
@@ -73,6 +73,7 @@ fn identity(owner: &str, r: IdentityRow) -> Identity {
         reply_to: r.2,
         signature: r.3,
         is_default: r.4,
+        signature_html: r.5,
     }
 }
 
@@ -80,7 +81,7 @@ fn identity(owner: &str, r: IdentityRow) -> Identity {
 /// a built-in one (no name, no signature).
 pub async fn identities(db: &PgPool, owner: &str) -> AppResult<Vec<Identity>> {
     let rows: Vec<IdentityRow> = sqlx::query_as(
-        "SELECT id, name, reply_to, signature, is_default FROM identities
+        "SELECT id, name, reply_to, signature, is_default, signature_html FROM identities
          WHERE owner = $1 ORDER BY is_default DESC, id",
     )
     .bind(owner)
@@ -93,6 +94,7 @@ pub async fn identities(db: &PgPool, owner: &str) -> AppResult<Vec<Identity>> {
             name: String::new(),
             reply_to: String::new(),
             signature: String::new(),
+            signature_html: String::new(),
             is_default: true,
         }]);
     }
@@ -129,6 +131,18 @@ pub async fn save_identity(
         return Err(AppError::BadRequest("signature is too long".into()));
     }
     let signature = i.signature.replace("\r\n", "\n").trim_end().to_owned();
+    // A formatted signature is sanitized like any outgoing HTML; pictures may be pasted in
+    // (data: images), hence the larger limit.
+    if i.signature_html.len() > 300_000 {
+        return Err(AppError::BadRequest(
+            "the formatted signature is too large (300 KB)".into(),
+        ));
+    }
+    let signature_html = if i.signature_html.trim().is_empty() {
+        String::new()
+    } else {
+        crate::compose::clean_outgoing_html(&i.signature_html)
+    };
 
     let mut tx = db.begin().await?;
     let count: (i64,) = sqlx::query_as("SELECT count(*) FROM identities WHERE owner = $1")
@@ -147,7 +161,7 @@ pub async fn save_identity(
         Some(id) => {
             let r = sqlx::query(
                 "UPDATE identities SET name = $3, reply_to = $4, signature = $5,
-                        is_default = is_default OR $6
+                        is_default = is_default OR $6, signature_html = $7
                  WHERE id = $1 AND owner = $2",
             )
             .bind(id)
@@ -156,6 +170,7 @@ pub async fn save_identity(
             .bind(&reply_to)
             .bind(&signature)
             .bind(make_default)
+            .bind(&signature_html)
             .execute(&mut *tx)
             .await?;
             if r.rows_affected() == 0 {
@@ -167,14 +182,15 @@ pub async fn save_identity(
                 return Err(AppError::BadRequest("too many identities".into()));
             }
             sqlx::query(
-                "INSERT INTO identities (owner, name, reply_to, signature, is_default)
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO identities (owner, name, reply_to, signature, is_default, signature_html)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(owner)
             .bind(&name)
             .bind(&reply_to)
             .bind(&signature)
             .bind(make_default)
+            .bind(&signature_html)
             .execute(&mut *tx)
             .await?;
         }
@@ -595,4 +611,108 @@ pub async fn delete_response(db: &PgPool, owner: &str, id: i64) -> AppResult<Vec
         .execute(db)
         .await?;
     responses(db, owner).await
+}
+
+// ---- Templates ----------------------------------------------------------------------------
+
+const MAX_TEMPLATES: i64 = 100;
+
+type TemplateRow = (i64, String, String, String, String, String, Option<String>);
+
+pub async fn templates(db: &PgPool, owner: &str) -> AppResult<Vec<Template>> {
+    let rows: Vec<TemplateRow> = sqlx::query_as(
+        "SELECT id, name, recipients, cc, subject, text, html FROM templates
+         WHERE owner = $1 ORDER BY lower(name), id",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, to, cc, subject, text, html)| Template {
+            id,
+            name,
+            to,
+            cc,
+            subject,
+            text,
+            html,
+        })
+        .collect())
+}
+
+pub async fn save_template(
+    db: &PgPool,
+    owner: &str,
+    t: &TemplateInput,
+) -> AppResult<Vec<Template>> {
+    let name = clean_line(&t.name, "name", 100)?;
+    if name.is_empty() {
+        return Err(AppError::BadRequest("give the template a name".into()));
+    }
+    let to = clean_line(&t.to, "To", 2000)?;
+    let cc = clean_line(&t.cc, "Cc", 2000)?;
+    let subject = clean_line(&t.subject, "subject", 500)?;
+    let text = t.text.replace("\r\n", "\n");
+    if text.len() > 100_000 || t.html.as_deref().is_some_and(|h| h.len() > 500_000) {
+        return Err(AppError::BadRequest("the template is too long".into()));
+    }
+    let html = t
+        .html
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+        .map(crate::compose::clean_outgoing_html);
+    match t.id {
+        Some(id) => {
+            let r = sqlx::query(
+                "UPDATE templates SET name = $3, recipients = $4, cc = $5, subject = $6, text = $7, html = $8
+                 WHERE id = $1 AND owner = $2",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(&name)
+            .bind(&to)
+            .bind(&cc)
+            .bind(&subject)
+            .bind(&text)
+            .bind(&html)
+            .execute(db)
+            .await?;
+            if r.rows_affected() == 0 {
+                return Err(AppError::NotFound);
+            }
+        }
+        None => {
+            let n: (i64,) = sqlx::query_as("SELECT count(*) FROM templates WHERE owner = $1")
+                .bind(owner)
+                .fetch_one(db)
+                .await?;
+            if n.0 >= MAX_TEMPLATES {
+                return Err(AppError::BadRequest("too many templates".into()));
+            }
+            sqlx::query(
+                "INSERT INTO templates (owner, name, recipients, cc, subject, text, html)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(owner)
+            .bind(&name)
+            .bind(&to)
+            .bind(&cc)
+            .bind(&subject)
+            .bind(&text)
+            .bind(&html)
+            .execute(db)
+            .await?;
+        }
+    }
+    templates(db, owner).await
+}
+
+pub async fn delete_template(db: &PgPool, owner: &str, id: i64) -> AppResult<Vec<Template>> {
+    sqlx::query("DELETE FROM templates WHERE id = $1 AND owner = $2")
+        .bind(id)
+        .bind(owner)
+        .execute(db)
+        .await?;
+    templates(db, owner).await
 }
