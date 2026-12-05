@@ -34,8 +34,17 @@ pub fn document(html: &str, cids: &HashMap<String, String>, allow_remote: bool) 
     // A blocked image keeps its <img> without a src: browsers draw a broken-image icon and
     // its alt text (often underlined, inside a link) where the picture would be. Leave them
     // out until the user shows images; the notice above the message says they are hidden.
+    // A picture drawn as a CSS background (Instagram's photo grid) leaves its sized box
+    // behind as blank space: a box whose style lost a url() and holds nothing but blocked
+    // images (a tile's small badge) shrinks to its text: nothing for a photo tile, the
+    // words for a banner.
     let head = if blocked {
-        "<style>img:not([src]){display:none!important}</style>"
+        concat!(
+            "<style>img:not([src]){display:none!important}",
+            "[style*=\"/*remote*/\"]:not(:has(:not(img:not([src])))){width:auto!important;height:auto!important;",
+            "min-width:0!important;min-height:0!important;padding:0!important;margin:0!important}",
+            "</style>"
+        )
     } else {
         ""
     };
@@ -319,6 +328,9 @@ fn strip_important(css: &str) -> String {
 
 /// Strips `@import` always, and `url(...)` pointing anywhere but `data:` unless remote
 /// content is allowed. Returns whether anything remote was removed.
+/// What a blocked `url(...)` becomes: no image, plus a comment `document` can select on.
+const BLOCKED_URL: &str = "none/*remote*/";
+
 pub fn neutralize_css(css: &str, allow_remote: bool) -> (String, bool) {
     let mut out = String::with_capacity(css.len());
     let mut hit = false;
@@ -358,7 +370,8 @@ pub fn neutralize_css(css: &str, allow_remote: bool) -> (String, bool) {
                 }
             } else {
                 hit = true;
-                out.push_str("none");
+                // The marker lets `document` collapse boxes that only held this picture.
+                out.push_str(BLOCKED_URL);
             }
             i = close;
             continue;
@@ -503,6 +516,16 @@ mod tests {
         assert!(!d.contains("important\""), "{d}");
         assert!(d.contains("display: inline-block ;width:30%"), "{d}");
         assert_eq!(strip_important("a:b ! IMPORTANT;c:d!important"), "a:b ;c:d");
+        // Instagram: photo tiles are sized divs with a background picture and no content.
+        let (d, _) = doc(
+            r#"<a href="https://i/p"><div style="background:url(https://t/p.jpg) center / cover; width:130px; height:162px"> <img src="https://t/badge.png" width="18"></div></a>"#,
+        );
+        assert!(!d.contains("https://t/"), "{d}");
+        assert!(d.contains("background:none/*remote*/ center"), "{d}");
+        assert!(
+            d.contains(r#"[style*="/*remote*/"]:not(:has(:not(img:not([src])))){width:auto"#),
+            "{d}"
+        );
     }
 
     #[test]
@@ -516,7 +539,7 @@ mod tests {
     fn css_scanner_handles_unicode_and_unclosed() {
         assert_eq!(
             neutralize_css("a{content:'é'} url(https://x", false).0,
-            "a{content:'é'} none"
+            "a{content:'é'} none/*remote*/"
         );
         assert_eq!(
             neutralize_css("color:red", false),
