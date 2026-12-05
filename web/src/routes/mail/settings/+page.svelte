@@ -651,6 +651,15 @@ async function importVcards(files: FileList | null) {
 	}
 }
 
+// ---- Tabs: on a phone the strip scrolls; keep the open one in view ------------------------
+let tabsEl = $state<HTMLElement>();
+$effect(() => {
+	void tab;
+	tabsEl
+		?.querySelector<HTMLElement>('[aria-current=page]')
+		?.scrollIntoView({ block: 'nearest', inline: 'center' });
+});
+
 // ---- Templates (made from compose: "Save this message as a template") ----------------------
 let templates = $state<Template[]>([]);
 async function loadTemplates() {
@@ -736,7 +745,7 @@ $effect(() => {
 		<button class="icon-btn menu" aria-label="Folders" onclick={() => (app.drawer = true)}><Icon name="menu" /></button>
 		<h1>Settings</h1>
 	</div>
-	<nav class="tabs" aria-label="Settings sections">
+	<nav class="tabs" aria-label="Settings sections" bind:this={tabsEl}>
 		{#each tabs as [id, label] (id)}
 			<a href="/mail/settings?{qs({ tab: id })}" class:active={tab === id} aria-current={tab === id ? 'page' : undefined}>{label}</a>
 		{/each}
@@ -1079,7 +1088,7 @@ $effect(() => {
 							<li>
 								<a href="/mail?{qs({ f: f.path })}">{f.name}</a>
 								<span class="sub">{f.messages} messages</span>
-								<span class="bar"><span style:width="{storage.folders[0]?.bytes ? (f.bytes / storage.folders[0].bytes) * 100 : 0}%"></span></span>
+								<span class="track"><span style:width="{storage.folders[0]?.bytes ? (f.bytes / storage.folders[0].bytes) * 100 : 0}%"></span></span>
 								<strong>{size(f.bytes)}</strong>
 							</li>
 						{/each}
@@ -1311,6 +1320,16 @@ $effect(() => {
 		scrollbar-width: none;
 		flex: none;
 	}
+	@media (max-width: 760px) {
+		/* A fade at the edges says there are more tabs to scroll to. */
+		.tabs {
+			padding: 4px 6px 0;
+			mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 22px), transparent);
+		}
+		.tabs a {
+			padding: 10px 10px;
+		}
+	}
 	.tabs a {
 		padding: 8px 12px;
 		white-space: nowrap;
@@ -1537,14 +1556,14 @@ $effect(() => {
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.sizes .bar {
+	.sizes .track {
 		display: block;
 		height: 6px;
 		border-radius: 3px;
 		background: var(--bg-active);
 		overflow: hidden;
 	}
-	.sizes .bar span {
+	.sizes .track span {
 		display: block;
 		height: 100%;
 		background: var(--accent);
@@ -1553,6 +1572,25 @@ $effect(() => {
 	.msize {
 		text-align: right;
 		font-variant-numeric: tabular-nums;
+	}
+	@media (max-width: 520px) {
+		.sizes li {
+			grid-template-columns: 1fr auto;
+			gap: 2px 10px;
+		}
+		.sizes a {
+			grid-area: 1 / 1;
+		}
+		.sizes strong {
+			grid-area: 1 / 2;
+		}
+		.sizes .sub {
+			grid-area: 2 / 1;
+		}
+		.sizes .track {
+			grid-area: 3 / 1 / 4 / 3;
+			margin-top: 4px;
+		}
 	}
 	.big .card-main a {
 		color: var(--text);

@@ -24,6 +24,31 @@ let {
 
 let open = $state(false);
 let root = $state<HTMLElement>();
+/** Where the menu goes. It is `position: fixed` and measured from the button, so a toolbar
+ *  that scrolls sideways (phones) can't clip it, and it always fits in the window. */
+let place = $state('');
+
+function measure() {
+	const t = root?.querySelector('.trigger')?.getBoundingClientRect();
+	if (!t) return;
+	const vw = document.documentElement.clientWidth;
+	const vh = window.innerHeight;
+	const below = vh - t.bottom - 8;
+	const above = t.top - 8;
+	const goUp = up ? above >= 160 || above > below : below < 220 && above > below;
+	const room = Math.max(120, (goUp ? above : below) - 4);
+	const v = goUp ? `bottom:${vh - t.top + 4}px` : `top:${t.bottom + 4}px`;
+	const h =
+		align === 'left'
+			? `left:${Math.max(8, Math.min(t.left, vw - 196))}px`
+			: `right:${Math.max(8, vw - t.right)}px`;
+	place = `${v};${h};max-height:${room}px;max-width:${vw - 16}px`;
+}
+
+function onscroll(e: Event) {
+	if (open && !(e.target instanceof Node && root?.querySelector('.pop')?.contains(e.target)))
+		measure();
+}
 
 function onwindowclick(e: MouseEvent) {
 	if (open && root && !root.contains(e.target as Node)) open = false;
@@ -44,7 +69,7 @@ function onkeydown(e: KeyboardEvent) {
 }
 </script>
 
-<svelte:window onclick={onwindowclick} />
+<svelte:window onclick={onwindowclick} onresize={() => open && measure()} onscrollcapture={onscroll} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="menu" bind:this={root} {onkeydown}>
@@ -57,11 +82,12 @@ function onkeydown(e: KeyboardEvent) {
 		onclick={(e) => {
 			e.stopPropagation();
 			open = !open;
+			if (open) measure();
 			if (open) queueMicrotask(() => (root?.querySelector<HTMLElement>('[aria-checked=true]') ?? root?.querySelector<HTMLElement>('[role^=menuitem]'))?.focus());
 		}}>{@render trigger()}</button
 	>
 	{#if open}
-		<div class="pop" class:left={align === 'left'} class:up role="menu">
+		<div class="pop" style={place} role="menu">
 			{#each items as item, i (i)}
 				{#if item === 'separator'}
 					<hr />
@@ -91,24 +117,16 @@ function onkeydown(e: KeyboardEvent) {
 		display: inline-flex;
 	}
 	.pop {
-		position: absolute;
-		top: calc(100% + 4px);
-		right: 0;
-		z-index: 30;
+		position: fixed;
+		z-index: 60;
+		overflow-y: auto;
+		overscroll-behavior: contain;
 		min-width: 180px;
 		padding: 4px;
 		border: 1px solid var(--border);
 		border-radius: var(--radius);
 		background: var(--bg);
 		box-shadow: var(--shadow);
-	}
-	.pop.up {
-		top: auto;
-		bottom: calc(100% + 4px);
-	}
-	.pop.left {
-		right: auto;
-		left: 0;
 	}
 	.heading {
 		padding: 6px 10px 2px;

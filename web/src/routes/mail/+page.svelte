@@ -610,6 +610,67 @@ function moveTo(e: Event) {
 }
 
 const openRow = $derived(list?.messages.find((m) => m.uid === openUid));
+
+// ---- Phones: the toolbars keep the main actions, the rest goes into a menu -------------------
+let narrow = $state(false);
+$effect(() => {
+	const mq = window.matchMedia('(max-width: 760px)');
+	narrow = mq.matches;
+	const on = () => (narrow = mq.matches);
+	mq.addEventListener('change', on);
+	return () => mq.removeEventListener('change', on);
+});
+const moveItems = $derived<MenuItem[]>([
+	{ heading: 'Move to' },
+	...moveTargets.map((f) => ({ label: f.name, run: () => remove('move', f.path) }))
+]);
+/** What a phone's toolbar has no room for, shared by the reader and the selection bar. */
+const organiseItems = $derived<MenuItem[]>([
+	...(inJunk
+		? [{ label: 'Not junk (!)', run: () => remove('notjunk') }]
+		: specialPath('junk')
+			? [{ label: 'Junk (!)', run: () => remove('junk') }]
+			: []),
+	...(brand.scheduling
+		? inSnoozed
+			? [{ label: 'Unsnooze (b)', run: () => remove('unsnooze') } as MenuItem]
+			: ['separator' as const, ...snoozeItems]
+		: []),
+	'separator',
+	...labelItems,
+	'separator',
+	...moveItems
+]);
+const readerPhoneItems = $derived<MenuItem[]>(
+	narrow && openRow
+		? [
+				{ label: 'Reply all (a)', run: () => respond('all') },
+				{ label: 'Forward (f)', run: () => respond('forward') },
+				{ label: 'Forward as attachment', run: () => respond('attach') },
+				{
+					label: openRow.flags.flagged ? 'Unstar (s)' : 'Star (s)',
+					run: () => setFlag('flagged', !openRow.flags.flagged, [openRow.uid])
+				},
+				{
+					label: 'Mark unread (u)',
+					run: () => {
+						setFlag('seen', false, [openRow.uid]);
+						nav({ m: null });
+					}
+				},
+				...organiseItems,
+				'separator'
+			]
+		: []
+);
+const bulkPhoneItems = $derived<MenuItem[]>([
+	{ label: 'Mark read', run: () => setFlag('seen', true) },
+	{ label: 'Mark unread', run: () => setFlag('seen', false) },
+	{ label: 'Star', run: () => setFlag('flagged', true) },
+	...organiseItems,
+	'separator',
+	{ label: 'Download selected', run: () => (location.href = exportUrl) }
+]);
 const lastPage = $derived(list ? Math.max(1, Math.ceil(list.total / list.page_size)) : 1);
 
 // With a message open, quietly load the next one so j / "next" is instant.
@@ -759,10 +820,10 @@ function onkey(e: KeyboardEvent) {
 			<div class="bar">
 				<input type="checkbox" checked={allSelected} onchange={selectAll} aria-label="Select all" />
 				<span class="sel">{selected.size} selected</span>
-				<button class="icon-btn" title="Mark read" onclick={() => setFlag('seen', true)}><Icon name="mailOpen" /></button>
-				<button class="icon-btn" title="Mark unread" onclick={() => setFlag('seen', false)}><Icon name="mail" /></button>
-				<button class="icon-btn" title="Star" onclick={() => setFlag('flagged', true)}><Icon name="star" /></button>
-				<select class="move" onchange={moveTo} aria-label="Move to folder">
+				<button class="icon-btn wide" title="Mark read" onclick={() => setFlag('seen', true)}><Icon name="mailOpen" /></button>
+				<button class="icon-btn wide" title="Mark unread" onclick={() => setFlag('seen', false)}><Icon name="mail" /></button>
+				<button class="icon-btn wide" title="Star" onclick={() => setFlag('flagged', true)}><Icon name="star" /></button>
+				<select class="move wide" onchange={moveTo} aria-label="Move to folder">
 					<option value="">Move to…</option>
 					{#each moveTargets as f (f.path)}<option value={f.path}>{f.name}</option>{/each}
 				</select>
@@ -771,20 +832,23 @@ function onkey(e: KeyboardEvent) {
 				{/if}
 				{#if brand.scheduling}
 					{#if inSnoozed}
-						<button class="icon-btn" title="Unsnooze (b)" onclick={() => remove('unsnooze')}><Icon name="inbox" /></button>
+						<button class="icon-btn wide" title="Unsnooze (b)" onclick={() => remove('unsnooze')}><Icon name="inbox" /></button>
 					{:else}
-						<span class="snooze"><Menu label="Snooze (b)" items={snoozeItems}>{#snippet trigger()}<Icon name="clock" />{/snippet}</Menu></span>
+						<span class="snooze wide"><Menu label="Snooze (b)" items={snoozeItems}>{#snippet trigger()}<Icon name="clock" />{/snippet}</Menu></span>
 					{/if}
 				{/if}
 				{#if inJunk}
-					<button class="icon-btn" title="Not junk (!)" onclick={() => remove('notjunk')}><Icon name="notJunk" /></button>
+					<button class="icon-btn wide" title="Not junk (!)" onclick={() => remove('notjunk')}><Icon name="notJunk" /></button>
 				{:else if specialPath('junk')}
-					<button class="icon-btn" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
+					<button class="icon-btn wide" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
 				{/if}
 				<button class="icon-btn danger" title="Delete (#)" onclick={() => remove('delete')}><Icon name="trash" /></button>
 				<span class="grow"></span>
-				<span class="label-menu"><Menu label="Label" items={labelItems}>{#snippet trigger()}<Icon name="tag" />{/snippet}</Menu></span>
-				<a class="icon-btn" href={exportUrl} download title="Download selected" aria-label="Download selected"><Icon name="download" /></a>
+				<span class="label-menu wide"><Menu label="Label" items={labelItems}>{#snippet trigger()}<Icon name="tag" />{/snippet}</Menu></span>
+				<a class="icon-btn wide" href={exportUrl} download title="Download selected" aria-label="Download selected"><Icon name="download" /></a>
+				{#if narrow}
+					<Menu label="More actions" items={bulkPhoneItems}>{#snippet trigger()}<Icon name="more" />{/snippet}</Menu>
+				{/if}
 				<button class="icon-btn" title="Clear selection" onclick={() => selected.clear()}><Icon name="x" /></button>
 			</div>
 		{:else}
@@ -1011,12 +1075,12 @@ function onkey(e: KeyboardEvent) {
 				<button class="btn reply" onclick={() => respond('reply')} aria-label="Reply"
 					><Icon name="reply" size={16} /> <span>Reply</span></button
 				>
-				<button class="icon-btn" title="Reply all (a)" onclick={() => respond('all')}><Icon name="replyAll" /></button>
-				<span class="fwd"><Menu label="Forward" items={forwardItems} align="left">{#snippet trigger()}<Icon name="forward" />{/snippet}</Menu></span>
+				<button class="icon-btn wide" title="Reply all (a)" onclick={() => respond('all')}><Icon name="replyAll" /></button>
+				<span class="fwd wide"><Menu label="Forward" items={forwardItems} align="left">{#snippet trigger()}<Icon name="forward" />{/snippet}</Menu></span>
 				<span class="grow"></span>
 				{#if openRow}
 					<button
-						class="icon-btn star"
+						class="icon-btn star wide"
 						class:on={openRow.flags.flagged}
 						title="Star (s)"
 						onclick={() => setFlag('flagged', !openRow.flags.flagged, [openRow.uid])}
@@ -1024,14 +1088,14 @@ function onkey(e: KeyboardEvent) {
 					>
 				{/if}
 				<button
-					class="icon-btn"
+					class="icon-btn wide"
 					title="Mark unread (u)"
 					onclick={() => {
 						setFlag('seen', false, [openUid]);
 						nav({ m: null });
 					}}><Icon name="mail" /></button
 				>
-				<select class="move" onchange={moveTo} aria-label="Move to folder">
+				<select class="move wide" onchange={moveTo} aria-label="Move to folder">
 					<option value="">Move…</option>
 					{#each moveTargets as f (f.path)}<option value={f.path}>{f.name}</option>{/each}
 				</select>
@@ -1040,23 +1104,24 @@ function onkey(e: KeyboardEvent) {
 				{/if}
 				{#if brand.scheduling}
 					{#if inSnoozed}
-						<button class="icon-btn" title="Unsnooze (b)" onclick={() => remove('unsnooze')}><Icon name="inbox" /></button>
+						<button class="icon-btn wide" title="Unsnooze (b)" onclick={() => remove('unsnooze')}><Icon name="inbox" /></button>
 					{:else}
-						<span class="snooze"><Menu label="Snooze (b)" items={snoozeItems}>{#snippet trigger()}<Icon name="clock" />{/snippet}</Menu></span>
+						<span class="snooze wide"><Menu label="Snooze (b)" items={snoozeItems}>{#snippet trigger()}<Icon name="clock" />{/snippet}</Menu></span>
 					{/if}
 				{/if}
 				{#if inJunk}
-					<button class="btn notjunk" title="Not junk (!)" onclick={() => remove('notjunk')}
+					<button class="btn notjunk wide" title="Not junk (!)" onclick={() => remove('notjunk')}
 						><Icon name="notJunk" size={16} /> <span>Not junk</span></button
 					>
 				{:else if specialPath('junk')}
-					<button class="icon-btn" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
+					<button class="icon-btn wide" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
 				{/if}
-				<span class="label-menu"><Menu label="Label" items={labelItems}>{#snippet trigger()}<Icon name="tag" />{/snippet}</Menu></span>
+				<span class="label-menu wide"><Menu label="Label" items={labelItems}>{#snippet trigger()}<Icon name="tag" />{/snippet}</Menu></span>
 				<button class="icon-btn danger" title="Delete (#)" onclick={() => remove('delete')}><Icon name="trash" /></button>
 				<Menu
 					label="More actions"
 					items={[
+						...readerPhoneItems,
 						{ label: 'Print', run: () => window.open(messageUrl('print'), '_blank', 'noopener') },
 						{ label: 'View source', run: () => window.open(messageUrl('raw'), '_blank', 'noopener') },
 						{ label: 'Download (.eml)', run: () => (location.href = messageUrl('raw', { download: 1 })) },
@@ -1178,6 +1243,7 @@ function onkey(e: KeyboardEvent) {
 	}
 	.search {
 		flex: 1;
+		min-width: 0;
 		display: flex;
 		align-items: center;
 		gap: 8px;
@@ -1676,8 +1742,17 @@ function onkey(e: KeyboardEvent) {
 		.notjunk span {
 			display: none;
 		}
-		.move {
-			max-width: 76px;
+		/* The rest is in the More menu (readerPhoneItems / bulkPhoneItems). */
+		.bar .wide {
+			display: none;
+		}
+		.bar {
+			padding: 0 6px;
+			gap: 2px;
+		}
+		.search input {
+			min-width: 0;
+			width: 100%;
 		}
 	}
 </style>

@@ -44,9 +44,12 @@ const more = async (label) => {
 };
 
 // ---- Shortcut help ------------------------------------------------------------------------
-await b.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
-await b.keyboard.press('?');
-await b.waitForSelector('[role=dialog][aria-label="Keyboard shortcuts"]');
+await b.waitForSelector('.rows li button.row');
+await until(async () => {
+  await b.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+  await b.keyboard.press('?');
+  return (await b.locator('[role=dialog][aria-label="Keyboard shortcuts"]').count()) > 0;
+}, 'the ? key opens the shortcut list');
 check((await b.locator('.help dt').count()) >= 15, 'press ? for the shortcut list');
 await b.screenshot({ path: SHOTS + 'tidy-help.png' });
 await b.keyboard.press('Escape');
@@ -137,6 +140,30 @@ await b.click('nav a.quota');
 await b.waitForSelector('.sizes li');
 check((await b.locator('.sizes li:has-text("Inbox")').count()) === 1, 'Storage lists folder sizes');
 await b.screenshot({ path: SHOTS + 'tidy-storage.png', fullPage: true });
+
+// ---- Phone: the toolbars fit, the rest is in More, menus stay on screen -----------------------
+const phone = await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true });
+const m = await phone.newPage();
+m.on('pageerror', (e) => problems.push(`phone pageerror: ${e.message}`));
+await m.goto(base + '/login');
+await m.fill('input[type=email]', 'bob@example.test');
+await m.fill('input[type=password]', 'bobpass');
+await m.click('button[type=submit]');
+await m.waitForURL('**/mail?f=INBOX');
+await m.waitForSelector('.rows li button.row');
+const fits = (sel) => m.$eval(sel, (el) => el.scrollWidth <= el.clientWidth + 1);
+check(await fits('section.list .bar'), 'phone: list toolbar fits');
+await m.click('.rows li button.row >> nth=0');
+await m.waitForSelector('article h2');
+check(await fits('section.reader .bar'), 'phone: reader toolbar fits');
+await m.click('.reader button[aria-label="More actions"]');
+const menu = await m.$eval('.reader .pop', (el) => {
+  const r = el.getBoundingClientRect();
+  return { inside: r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, text: el.textContent };
+});
+check(menu.inside && /Reply all/.test(menu.text) && /Move to/.test(menu.text), 'phone: More menu is on screen and holds the hidden actions');
+await m.screenshot({ path: SHOTS + 'tidy-phone-more.png' });
+await phone.close();
 
 await browser.close();
 for (const t of await bobApi('GET', '/api/templates')) await bobApi('DELETE', `/api/templates/${t.id}`);
