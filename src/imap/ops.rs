@@ -180,8 +180,12 @@ pub async fn folders(s: &mut Session) -> AppResult<Vec<Folder>> {
     let mut out = Vec::new();
     for l in list(s).await? {
         let (total, unread) = if l.selectable {
-            let st = s.status(&l.path, "(MESSAGES UNSEEN)").await?;
-            (st.exists, st.unseen.unwrap_or(0))
+            match s.status(&l.path, "(MESSAGES UNSEEN)").await {
+                Ok(st) => (st.exists, st.unseen.unwrap_or(0)),
+                // Deleted (by another tab or client) since LIST: leave it out.
+                Err(async_imap::error::Error::No(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
         } else {
             (0, 0)
         };

@@ -124,7 +124,12 @@ pub async fn search_all(
     let mut hits = Vec::new();
     let mut matched = 0usize;
     for f in folders.iter().filter(|f| f.selectable && f.total > 0) {
-        let uids = c.sorted(&f.path, &criteria).await?;
+        let uids = match c.sorted(&f.path, &criteria).await {
+            Ok(u) => u,
+            // Deleted (by another tab or client) since it was listed.
+            Err(AppError::NotFound) => continue,
+            Err(e) => return Err(e),
+        };
         matched += uids.len();
         // Only the newest few per folder can make the overall cut.
         let top: Vec<u32> = uids.iter().take(SEARCH_ALL_LIMIT).copied().collect();
