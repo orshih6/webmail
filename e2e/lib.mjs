@@ -58,9 +58,19 @@ export async function launch() {
   return browser;
 }
 
+/** fetch that waits out a mail server that is briefly away (502/503/504: restarting, or
+ *  reloading after a password change in another suite), for up to ~30 s. */
+async function patient(url, init) {
+  for (let i = 0; ; i++) {
+    const r = await fetch(url, init);
+    if (![502, 503, 504].includes(r.status) || i >= 30) return r;
+    await new Promise((ok) => setTimeout(ok, 1000));
+  }
+}
+
 /** Signs in over the API and returns a tiny client (cookie + CSRF handled). */
 export async function apiClient(email, password) {
-  const res = await fetch(`${BASE}/api/login`, {
+  const res = await patient(`${BASE}/api/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ email, password })
@@ -69,7 +79,7 @@ export async function apiClient(email, password) {
   const cookie = res.headers.get('set-cookie').split(';')[0];
   const { csrf } = await res.json();
   return async (method, path, body) => {
-    const r = await fetch(`${BASE}${path}`, {
+    const r = await patient(`${BASE}${path}`, {
       method,
       headers: { cookie, 'x-csrf-token': csrf, ...(body ? { 'content-type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined
