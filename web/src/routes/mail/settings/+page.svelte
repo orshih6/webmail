@@ -3,21 +3,37 @@ import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { api, qs } from '$lib/api/client';
 import type { Contact } from '$lib/api/types/Contact';
+import type { ContactGroup } from '$lib/api/types/ContactGroup';
+import type { Filter } from '$lib/api/types/Filter';
+import type { FilterAction } from '$lib/api/types/FilterAction';
+import type { FilterRule } from '$lib/api/types/FilterRule';
+import type { Filters } from '$lib/api/types/Filters';
 import type { Identity } from '$lib/api/types/Identity';
 import type { IdentityInput } from '$lib/api/types/IdentityInput';
 import type { Prefs } from '$lib/api/types/Prefs';
+import type { Vacation } from '$lib/api/types/Vacation';
 import Icon from '$lib/components/Icon.svelte';
+import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
+import { full } from '$lib/format';
+import { askPermission, permission, test as testAlert } from '$lib/notify';
 import { app, applyTheme, brand, fail, pageTitle, toast } from '$lib/state.svelte';
 
-type Tab = 'general' | 'identities' | 'contacts' | 'about';
+type Tab = 'general' | 'filters' | 'vacation' | 'identities' | 'contacts' | 'about';
 const tab = $derived((page.url.searchParams.get('tab') ?? 'general') as Tab);
-const tabs: [Tab, string][] = [
+// Filters and the automatic reply need ManageSieve on the server (brand.filters).
+const tabs = $derived<[Tab, string][]>([
 	['general', 'General'],
+	...(brand.filters
+		? ([
+				['filters', 'Filters'],
+				['vacation', 'Out of office']
+			] as [Tab, string][])
+		: []),
 	['identities', 'Identities'],
 	['contacts', 'Contacts'],
 	['about', 'About']
-];
+]);
 
 // ---- General ----------------------------------------------------------------------------
 async function savePrefs(patch: Partial<Prefs>) {
@@ -32,6 +48,280 @@ async function savePrefs(patch: Partial<Prefs>) {
 		applyTheme(before.theme);
 		fail(e);
 	}
+}
+
+// ---- New-mail alerts --------------------------------------------------------------------
+let alertPermission = $state(permission());
+
+async function setDesktopAlerts(on: boolean) {
+	if (on) {
+		alertPermission = await askPermission();
+		if (alertPermission !== 'granted') {
+			toast(
+				alertPermission === 'unsupported'
+					? 'This browser cannot show notifications'
+					: 'Notifications are blocked for this site. Allow them in your browser’s site settings.',
+				'error'
+			);
+			return;
+		}
+	}
+	savePrefs({ notify_desktop: on });
+}
+
+// ---- Filters and the automatic reply (ManageSieve) ---------------------------------------
+let filters = $state<Filters | null>(null);
+let filtersFailed = $state(false);
+let saving = $state(false);
+
+async function loadFilters() {
+	filtersFailed = false;
+	try {
+		filters = await api<Filters>('GET', '/filters');
+		vacation = { ...filters.vacation };
+	} catch (e) {
+		filtersFailed = true;
+		fail(e);
+	}
+}
+
+/** Saves the whole set (the server writes one script); keeps the editor open on failure. */
+async function saveFilters(next: Filters, done: string): Promise<boolean> {
+	saving = true;
+	try {
+		filters = await api<Filters>('POST', '/filters', next);
+		vacation = { ...filters.vacation };
+		toast(done);
+		return true;
+	} catch (e) {
+		fail(e);
+		return false;
+	} finally {
+		saving = false;
+	}
+}
+
+const fieldLabels: [FilterRule['field'], string][] = [
+	['subject', 'Subject'],
+	['from', 'From'],
+	['to', 'To'],
+	['cc', 'Cc'],
+	['recipient', 'To or Cc'],
+	['body', 'Message text'],
+	['size', 'Size']
+];
+const textOps: [FilterRule['op'], string][] = [
+	['contains', 'contains'],
+	['not_contains', 'doesn’t contain'],
+	['is', 'is'],
+	['not_is', 'isn’t']
+];
+const sizeOps: [FilterRule['op'], string][] = [
+	['over', 'is larger than'],
+	['under', 'is smaller than']
+];
+const actionLabels: [FilterAction['type'], string][] = [
+	['move', 'Move to folder'],
+	['copy', 'Copy to folder'],
+	['forward', 'Forward to'],
+	['forward_copy', 'Send a copy to'],
+	['mark_read', 'Mark as read'],
+	['star', 'Star it'],
+	['discard', 'Delete it'],
+	['stop', 'Stop, skip the filters below']
+];
+const folderName = (path: string) => app.folders.find((f) => f.path === path)?.name ?? path;
+const targetFolders = $derived(app.folders.filter((f) => f.selectable));
+
+function describeRule(r: FilterRule) {
+	const field = fieldLabels.find(([k]) => k === r.field)?.[1] ?? r.field;
+	const op = [...textOps, ...sizeOps].find(([k]) => k === r.op)?.[1] ?? r.op;
+	return r.field === 'size' ? `${field} ${op} ${r.value}` : `${field} ${op} “${r.value}”`;
+}
+
+function describeAction(a: FilterAction) {
+	switch (a.type) {
+		case 'move':
+			return `move to ${folderName(a.folder)}`;
+		case 'copy':
+			return `copy to ${folderName(a.folder)}`;
+		case 'forward':
+			return `forward to ${a.to}`;
+		case 'forward_copy':
+			return `send a copy to ${a.to}`;
+		case 'mark_read':
+			return 'mark as read';
+		case 'star':
+			return 'star it';
+		case 'discard':
+			return 'delete it';
+		case 'stop':
+			return 'skip the filters below';
+	}
+}
+
+function describe(f: Filter) {
+	const when =
+		f.match === 'always'
+			? 'Every message'
+			: `If ${f.rules.map(describeRule).join(f.match === 'any' ? ' or ' : ' and ')}`;
+	const what = f.actions.map(describeAction).join(', ');
+	return `${when}: ${what}`;
+}
+
+// The filter being edited: its index, or null for a new one.
+let draft = $state<Filter | null>(null);
+let draftIndex = $state<number | null>(null);
+
+const blankRule = (): FilterRule => ({ field: 'subject', op: 'contains', value: '' });
+
+function newFilter() {
+	draftIndex = null;
+	draft = {
+		name: '',
+		enabled: true,
+		match: 'all',
+		rules: [blankRule()],
+		actions: [
+			{
+				type: 'move',
+				folder:
+					targetFolders.find((f) => f.special === 'archive')?.path ??
+					targetFolders[0]?.path ??
+					'INBOX'
+			}
+		],
+		raw: null
+	};
+}
+
+function editFilter(i: number) {
+	if (!filters) return;
+	draftIndex = i;
+	draft = structuredClone($state.snapshot(filters.filters[i]));
+}
+
+function setField(r: FilterRule, field: FilterRule['field']) {
+	const wasSize = r.field === 'size';
+	r.field = field;
+	if (field === 'size' && !wasSize) {
+		r.op = 'over';
+		r.value = '';
+	} else if (field !== 'size' && wasSize) {
+		r.op = 'contains';
+		r.value = '';
+	}
+}
+
+function setAction(i: number, type: FilterAction['type']) {
+	if (!draft) return;
+	const first = targetFolders[0]?.path ?? 'INBOX';
+	const a: FilterAction =
+		type === 'move' || type === 'copy'
+			? { type, folder: first }
+			: type === 'forward' || type === 'forward_copy'
+				? { type, to: '' }
+				: { type };
+	draft.actions[i] = a;
+}
+
+function setMatch(m: Filter['match']) {
+	if (!draft) return;
+	draft.match = m;
+	if (m === 'always') draft.rules = [];
+	else if (!draft.rules.length) draft.rules = [blankRule()];
+}
+
+async function saveDraft(e: SubmitEvent) {
+	e.preventDefault();
+	if (!filters || !draft) return;
+	const list = [...$state.snapshot(filters.filters)];
+	const f = $state.snapshot(draft);
+	if (draftIndex === null) list.push(f);
+	else list[draftIndex] = f;
+	if (await saveFilters({ ...$state.snapshot(filters), filters: list }, 'Filter saved'))
+		draft = null;
+}
+
+async function changeFilters(fn: (list: Filter[]) => void, done: string) {
+	if (!filters) return;
+	const list = [...$state.snapshot(filters.filters)];
+	fn(list);
+	await saveFilters({ ...$state.snapshot(filters), filters: list }, done);
+}
+
+function deleteFilter(i: number) {
+	if (!filters || !confirm(`Delete the filter “${filters.filters[i].name}”?`)) return;
+	changeFilters((l) => l.splice(i, 1), 'Filter deleted');
+}
+
+function moveFilter(i: number, by: -1 | 1) {
+	changeFilters((l) => {
+		const [f] = l.splice(i, 1);
+		l.splice(i + by, 0, f);
+	}, 'Order saved');
+}
+
+function toggleFilter(i: number, on: boolean) {
+	changeFilters(
+		(l) => (l[i] = { ...l[i], enabled: on }),
+		on ? 'Filter turned on' : 'Filter turned off'
+	);
+}
+
+// ---- Out of office ----------------------------------------------------------------------
+let vacation = $state<Vacation>({
+	enabled: false,
+	subject: '',
+	body: '',
+	start: null,
+	end: null,
+	zone: null,
+	days: null,
+	addresses: []
+});
+
+/** The browser's UTC offset as Sieve wants it: "+0800". */
+function zone() {
+	const m = -new Date().getTimezoneOffset();
+	const a = Math.abs(m);
+	return `${m >= 0 ? '+' : '-'}${String(Math.floor(a / 60)).padStart(2, '0')}${String(a % 60).padStart(2, '0')}`;
+}
+
+const today = () => new Date().toLocaleDateString('sv'); // YYYY-MM-DD, local
+const day = (d: string) =>
+	new Date(`${d}T00:00`).toLocaleDateString(undefined, {
+		day: 'numeric',
+		month: 'long',
+		year: 'numeric'
+	});
+
+const vacationStatus = $derived.by(() => {
+	const v = filters?.vacation;
+	if (!v?.enabled) return 'Off';
+	if (v.end && v.end < today()) return `Ended on ${day(v.end)}`;
+	if (v.start && v.start > today())
+		return `Scheduled: replies from ${day(v.start)}${v.end ? ` to ${day(v.end)}` : ''}`;
+	return v.end ? `On until ${day(v.end)}` : 'On: replying to new mail';
+});
+
+async function saveVacation(e: SubmitEvent) {
+	e.preventDefault();
+	if (!filters) return;
+	const v = $state.snapshot(vacation);
+	const dated = !!(v.start || v.end);
+	const next = {
+		...v,
+		subject: v.subject.trim(),
+		start: v.start || null,
+		end: v.end || null,
+		days: v.days ? Number(v.days) : null,
+		zone: dated ? zone() : null
+	};
+	await saveFilters(
+		{ ...$state.snapshot(filters), vacation: next },
+		next.enabled ? 'Automatic reply is on' : 'Automatic reply saved (off)'
+	);
 }
 
 // ---- Identities -------------------------------------------------------------------------
@@ -101,7 +391,8 @@ const shortcuts: [string, string][] = [
 	['u', 'Mark unread and close'],
 	['x', 'Select'],
 	['#  or  Delete', 'Delete'],
-	['!', 'Junk'],
+	['e', 'Archive'],
+	['!', 'Junk (in Junk: not junk)'],
 	['/', 'Search'],
 	['Esc', 'Close / clear selection'],
 	['⌘/Ctrl + Enter', 'Send (while writing)'],
@@ -109,8 +400,105 @@ const shortcuts: [string, string][] = [
 	['⌘/Ctrl + K', 'Insert link (rich text)']
 ];
 
+// ---- Contact groups -----------------------------------------------------------------------
+let groups = $state<ContactGroup[]>([]);
+/** Shown group, or null for everyone. */
+let groupId = $state<number | null>(null);
+const group = $derived(groups.find((g) => g.id === groupId) ?? null);
+/** Inline name field: a new group (optionally created for `andAdd`), or renaming `group`. */
+let groupEdit = $state<{ mode: 'new'; andAdd: number | null } | { mode: 'rename' } | null>(null);
+let groupName = $state('');
+
+async function loadGroups() {
+	try {
+		groups = await api<ContactGroup[]>('GET', '/groups');
+	} catch (e) {
+		fail(e);
+	}
+}
+
+function startGroup(andAdd: number | null = null) {
+	groupEdit = { mode: 'new', andAdd };
+	groupName = '';
+}
+
+async function commitGroup(e: SubmitEvent) {
+	e.preventDefault();
+	if (!groupEdit) return;
+	const name = groupName.trim();
+	if (!name) {
+		groupEdit = null;
+		return;
+	}
+	try {
+		if (groupEdit.mode === 'rename' && group) {
+			await api<ContactGroup>('POST', '/groups', { id: group.id, name });
+		} else if (groupEdit.mode === 'new') {
+			const g = await api<ContactGroup>('POST', '/groups', { id: null, name });
+			if (groupEdit.andAdd !== null)
+				await api<ContactGroup>('POST', `/groups/${g.id}/members`, {
+					contacts: [groupEdit.andAdd],
+					add: true
+				});
+			toast(groupEdit.andAdd !== null ? `Added to new group “${name}”` : `Group “${name}” created`);
+			if (groupEdit.andAdd === null) groupId = g.id;
+		}
+		groupEdit = null;
+		await loadGroups();
+	} catch (err) {
+		fail(err);
+	}
+}
+
+async function deleteGroup() {
+	if (!group || !confirm(`Delete the group “${group.name}”? The contacts in it stay.`)) return;
+	try {
+		await api('DELETE', `/groups/${group.id}`);
+		groupId = null;
+		await loadGroups();
+	} catch (e) {
+		fail(e);
+	}
+}
+
+async function toggleMember(g: ContactGroup, c: Contact) {
+	const add = !g.members.includes(c.id);
+	try {
+		const updated = await api<ContactGroup>('POST', `/groups/${g.id}/members`, {
+			contacts: [c.id],
+			add
+		});
+		groups = groups.map((x) => (x.id === g.id ? updated : x));
+		toast(add ? `Added to ${g.name}` : `Removed from ${g.name}`);
+	} catch (e) {
+		fail(e);
+	}
+}
+
+function groupItems(c: Contact): MenuItem[] {
+	return [
+		{ heading: 'Groups' },
+		...groups.map((g) => ({
+			label: g.name,
+			checked: g.members.includes(c.id),
+			run: () => toggleMember(g, c)
+		})),
+		...(groups.length ? (['separator'] as const) : []),
+		{ label: 'New group…', run: () => startGroup(c.id) }
+	];
+}
+
+function writeTo(list: Contact[]) {
+	const to = list.map((c) => full({ name: c.name || null, email: c.email })).join(', ');
+	goto(`/mail/compose?${qs({ to })}`);
+}
+
 const shown = $derived(
-	contacts.filter((c) => `${c.name} ${c.email}`.toLowerCase().includes(filter.trim().toLowerCase()))
+	contacts.filter(
+		(c) =>
+			(!group || group.members.includes(c.id)) &&
+			`${c.name} ${c.email}`.toLowerCase().includes(filter.trim().toLowerCase())
+	)
 );
 
 let contactsLoaded = $state(false);
@@ -157,7 +545,11 @@ async function deleteContact(c: Contact) {
 
 $effect(() => {
 	if (tab === 'identities') loadIdentities();
-	if (tab === 'contacts') loadContacts();
+	if (tab === 'contacts') {
+		loadContacts();
+		loadGroups();
+	}
+	if ((tab === 'filters' || tab === 'vacation') && brand.filters && !filters) loadFilters();
 });
 </script>
 
@@ -208,6 +600,26 @@ $effect(() => {
 				</label>
 			</div>
 			<div class="group">
+				<h2>New mail</h2>
+				<p class="hint">While {brand.app_name} is open in a tab, new mail in Inbox can alert you.</p>
+				<label class="line">
+					<input type="checkbox" checked={app.prefs.notify_desktop && alertPermission === 'granted'} onchange={(e) => setDesktopAlerts(e.currentTarget.checked)} />
+					<span>Show a desktop notification when the tab isn’t in front</span>
+				</label>
+				{#if app.prefs.notify_desktop && alertPermission === 'denied'}
+					<p class="warn">Notifications are blocked for this site. Allow them in your browser’s site settings to see them.</p>
+				{/if}
+				<label class="line">
+					<input type="checkbox" checked={app.prefs.notify_sound} onchange={(e) => savePrefs({ notify_sound: e.currentTarget.checked })} />
+					<span>Play a sound</span>
+				</label>
+				<button
+					class="btn"
+					disabled={!app.prefs.notify_sound && !(app.prefs.notify_desktop && alertPermission === 'granted')}
+					onclick={() => testAlert(app.prefs.notify_desktop, app.prefs.notify_sound)}><Icon name="bell" size={16} /> Test</button
+				>
+			</div>
+			<div class="group">
 				<h2>Privacy</h2>
 				<p class="hint">Remote images can tell the sender when and where you opened a message.</p>
 				<div class="choice column" role="radiogroup" aria-label="Load remote images">
@@ -219,6 +631,166 @@ $effect(() => {
 					{/each}
 				</div>
 			</div>
+		{:else if tab === 'filters'}
+			<p class="hint">
+				Filters run on the mail server as mail arrives, so they work even when {brand.app_name} is closed. They run
+				from top to bottom.
+			</p>
+			{#if !filters}
+				{#if filtersFailed}
+					<button class="btn" onclick={loadFilters}>Try again</button>
+				{:else}
+					<div aria-busy="true"><Skeleton kind="lines" count={3} /></div>
+				{/if}
+			{:else}
+				<ul class="cards filters">
+					{#each filters.filters as f, i (i)}
+						<li class:off={!f.enabled}>
+							{#if f.raw === null}
+								<input
+									type="checkbox"
+									class="switch"
+									role="switch"
+									checked={f.enabled}
+									disabled={saving}
+									aria-label="{f.name}: {f.enabled ? 'on' : 'off'}"
+									onchange={(e) => toggleFilter(i, e.currentTarget.checked)}
+								/>
+							{/if}
+							<div class="card-main">
+								<strong>{f.name}</strong>
+								{#if !f.enabled}<span class="badge muted">Off</span>{/if}
+								{#if f.raw === null}
+									<div class="sub">{describe(f)}</div>
+								{:else}
+									<div class="sub">Made in another program. It keeps working; change it there.</div>
+									<details>
+										<summary>Show the rule</summary>
+										<pre class="raw">{f.raw}</pre>
+									</details>
+								{/if}
+							</div>
+							<div class="order">
+								<button class="icon-btn small" aria-label="Move {f.name} up" disabled={i === 0 || saving} onclick={() => moveFilter(i, -1)}><Icon name="up" size={16} /></button>
+								<button class="icon-btn small" aria-label="Move {f.name} down" disabled={i === filters.filters.length - 1 || saving} onclick={() => moveFilter(i, 1)}><Icon name="down" size={16} /></button>
+							</div>
+							{#if f.raw === null}<button class="btn" onclick={() => editFilter(i)}>Edit</button>{/if}
+							<button class="icon-btn" aria-label="Delete filter {f.name}" disabled={saving} onclick={() => deleteFilter(i)}><Icon name="trash" /></button>
+						</li>
+					{:else}
+						<li class="empty">No filters yet. A filter can sort mail into folders, forward it, star it or delete it as it arrives.</li>
+					{/each}
+				</ul>
+				{#if draft}
+					<form class="editor" onsubmit={saveDraft}>
+						<h2>{draftIndex === null ? 'New filter' : 'Edit filter'}</h2>
+						<label><span>Name</span><input class="field" bind:value={draft.name} required maxlength="100" placeholder="Newsletters" /></label>
+						<label>
+							<span>Apply to</span>
+							<select class="field" value={draft.match} onchange={(e) => setMatch(e.currentTarget.value as Filter['match'])}>
+								<option value="all">Messages that match all of these conditions</option>
+								<option value="any">Messages that match any of these conditions</option>
+								<option value="always">Every incoming message</option>
+							</select>
+						</label>
+						{#if draft.match !== 'always'}
+							<fieldset>
+								<legend>Conditions</legend>
+								{#each draft.rules as r, ri (ri)}
+									<div class="rule">
+										<select class="field" value={r.field} aria-label="Field" onchange={(e) => setField(r, e.currentTarget.value as FilterRule['field'])}>
+											{#each fieldLabels as [k, label] (k)}<option value={k}>{label}</option>{/each}
+										</select>
+										<select class="field" bind:value={r.op} aria-label="Comparison">
+											{#each r.field === 'size' ? sizeOps : textOps as [k, label] (k)}<option value={k}>{label}</option>{/each}
+										</select>
+										<input
+											class="field grow"
+											bind:value={r.value}
+											required
+											aria-label="Value"
+											placeholder={r.field === 'size' ? 'e.g. 5M' : r.field === 'from' ? 'name or address' : 'text'}
+										/>
+										<button
+											type="button"
+											class="icon-btn"
+											aria-label="Remove condition"
+											disabled={draft.rules.length === 1}
+											onclick={() => draft?.rules.splice(ri, 1)}><Icon name="x" /></button
+										>
+									</div>
+								{/each}
+								<button type="button" class="btn link" onclick={() => draft?.rules.push(blankRule())}>+ Add a condition</button>
+							</fieldset>
+						{/if}
+						<fieldset>
+							<legend>Then</legend>
+							{#each draft.actions as a, ai (ai)}
+								<div class="rule">
+									<select class="field" value={a.type} aria-label="Action" onchange={(e) => setAction(ai, e.currentTarget.value as FilterAction['type'])}>
+										{#each actionLabels as [k, label] (k)}<option value={k}>{label}</option>{/each}
+									</select>
+									{#if a.type === 'move' || a.type === 'copy'}
+										<select class="field grow" bind:value={a.folder} aria-label="Folder">
+											{#each targetFolders as f (f.path)}<option value={f.path}>{f.name}</option>{/each}
+										</select>
+									{:else if a.type === 'forward' || a.type === 'forward_copy'}
+										<input class="field grow" type="email" bind:value={a.to} required aria-label="Address" placeholder="someone@example.com" />
+									{:else}
+										<span class="grow"></span>
+									{/if}
+									<button
+										type="button"
+										class="icon-btn"
+										aria-label="Remove action"
+										disabled={draft.actions.length === 1}
+										onclick={() => draft?.actions.splice(ai, 1)}><Icon name="x" /></button
+									>
+								</div>
+							{/each}
+							<button type="button" class="btn link" onclick={() => draft?.actions.push({ type: 'mark_read' })}>+ Add an action</button>
+						</fieldset>
+						<div class="row-actions">
+							<button class="btn primary" type="submit" disabled={saving}>Save filter</button>
+							<button class="btn" type="button" onclick={() => (draft = null)}>Cancel</button>
+						</div>
+					</form>
+				{:else}
+					<button class="btn" onclick={newFilter}><Icon name="filter" size={16} /> New filter</button>
+				{/if}
+			{/if}
+		{:else if tab === 'vacation'}
+			<p class="hint">
+				An automatic reply to people who write to you while you’re away. The mail server sends it, so it works even when
+				{brand.app_name} is closed, and each sender gets it once every few days, not for every message.
+			</p>
+			{#if !filters}
+				{#if filtersFailed}
+					<button class="btn" onclick={loadFilters}>Try again</button>
+				{:else}
+					<div aria-busy="true"><Skeleton kind="lines" count={3} /></div>
+				{/if}
+			{:else}
+				<p class="status" class:on={filters.vacation.enabled}><strong>Status:</strong> {vacationStatus}</p>
+				<form class="editor" onsubmit={saveVacation}>
+					<label class="line"><input type="checkbox" bind:checked={vacation.enabled} /> <span>Send an automatic reply</span></label>
+					<label><span>Subject</span><input class="field" bind:value={vacation.subject} maxlength="200" placeholder="Out of office" /></label>
+					<label><span>Message</span><textarea class="field" rows="6" bind:value={vacation.body} required={vacation.enabled} placeholder="I’m away until Monday and will reply when I’m back."></textarea></label>
+					<div class="dates">
+						<label><span>First day (optional)</span><input class="field" type="date" bind:value={vacation.start} /></label>
+						<label><span>Last day (optional)</span><input class="field" type="date" bind:value={vacation.end} min={vacation.start ?? undefined} /></label>
+					</div>
+					<label>
+						<span>Reply to the same person at most once every</span>
+						<span class="inline">
+							<input class="field small-num" type="number" min="1" max="365" bind:value={vacation.days} placeholder="7" aria-label="Days between replies" /> days
+						</span>
+					</label>
+					<div class="row-actions">
+						<button class="btn primary" type="submit" disabled={saving}>Save</button>
+					</div>
+				</form>
+			{/if}
 		{:else if tab === 'identities'}
 			<p class="hint">
 				Identities change the name people see, where replies go, and your signature. Mail is always
@@ -281,6 +853,41 @@ $effect(() => {
 				</dl>
 			</div>
 		{:else}
+			<div class="chips" role="group" aria-label="Groups">
+				<button class="chip" class:on={groupId === null} aria-pressed={groupId === null} onclick={() => (groupId = null)}>All contacts</button>
+				{#each groups as g (g.id)}
+					<button class="chip" class:on={groupId === g.id} aria-pressed={groupId === g.id} onclick={() => (groupId = g.id)}
+						>{g.name} <span class="n">{g.members.length}</span></button
+					>
+				{/each}
+				{#if groupEdit?.mode === 'new'}
+					<form class="chip-form" onsubmit={commitGroup}>
+						<!-- svelte-ignore a11y_autofocus -->
+						<input class="field" bind:value={groupName} placeholder="Group name" aria-label="Group name" autofocus maxlength="100" onkeydown={(e) => e.key === 'Escape' && (groupEdit = null)} />
+						<button class="btn primary" type="submit">Create</button>
+						<button class="btn" type="button" onclick={() => (groupEdit = null)}>Cancel</button>
+					</form>
+				{:else}
+					<button class="chip add-chip" onclick={() => startGroup()}>+ New group</button>
+				{/if}
+			</div>
+			{#if group}
+				<div class="group-head">
+					{#if groupEdit?.mode === 'rename'}
+						<form class="chip-form" onsubmit={commitGroup}>
+							<!-- svelte-ignore a11y_autofocus -->
+							<input class="field" bind:value={groupName} aria-label="Group name" autofocus maxlength="100" onkeydown={(e) => e.key === 'Escape' && (groupEdit = null)} />
+							<button class="btn primary" type="submit">Rename</button>
+							<button class="btn" type="button" onclick={() => (groupEdit = null)}>Cancel</button>
+						</form>
+					{:else}
+						<h2>{group.name} <span class="sub">· {group.members.length} {group.members.length === 1 ? 'person' : 'people'}</span></h2>
+						<button class="btn" disabled={!shown.length} onclick={() => writeTo(shown)}><Icon name="pen" size={16} /> Write to group</button>
+						<button class="btn" onclick={() => { groupEdit = { mode: 'rename' }; groupName = group?.name ?? ''; }}>Rename</button>
+						<button class="icon-btn" aria-label="Delete group {group.name}" onclick={deleteGroup}><Icon name="trash" /></button>
+					{/if}
+				</div>
+			{/if}
 			<form class="add" onsubmit={addContact}>
 				<input class="field" placeholder="Name" bind:value={newName} aria-label="Name" />
 				<input class="field" type="email" placeholder="email@example.com" required bind:value={newEmail} aria-label="Email" />
@@ -305,6 +912,9 @@ $effect(() => {
 								{#if c.name}<div class="sub">{c.email}</div>{/if}
 							</div>
 							<button class="icon-btn" title="Write to {c.email}" aria-label="Write" onclick={() => goto(`/mail/compose?${qs({ to: c.name ? `${c.name} <${c.email}>` : c.email })}`)}><Icon name="pen" /></button>
+							<Menu label="Groups for {c.name || c.email}" items={groupItems(c)}>
+								{#snippet trigger()}<Icon name="users" />{/snippet}
+							</Menu>
 							<button
 								class="icon-btn"
 								aria-label="Edit contact"
@@ -318,7 +928,9 @@ $effect(() => {
 						{/if}
 					</li>
 				{:else}
-					{#if contactsLoaded}<li class="empty">No contacts yet. People you write to are suggested automatically while you type.</li>{/if}
+					{#if contactsLoaded}<li class="empty">{group
+								? 'No one in this group yet. Use the people button next to a contact to add them.'
+								: 'No contacts yet. People you write to are suggested automatically while you type.'}</li>{/if}
 				{/each}
 			</ul>
 		{/if}
@@ -353,9 +965,13 @@ $effect(() => {
 		gap: 4px;
 		padding: 8px 14px 0;
 		border-bottom: 1px solid var(--border);
+		overflow-x: auto;
+		scrollbar-width: none;
+		flex: none;
 	}
 	.tabs a {
 		padding: 8px 12px;
+		white-space: nowrap;
 		border-bottom: 2px solid transparent;
 		color: var(--text-soft);
 		text-decoration: none;
@@ -535,6 +1151,194 @@ $effect(() => {
 		color: var(--text-faint);
 		border: 0 !important;
 	}
+	.warn {
+		margin: -4px 0 10px 26px;
+		color: var(--danger);
+		font-size: 13px;
+	}
+	.btn :global(svg) {
+		margin-right: 2px;
+	}
+	.filters li {
+		align-items: center;
+	}
+	.filters li.off .card-main {
+		opacity: 0.65;
+	}
+	.badge.muted {
+		background: var(--bg-active);
+		color: var(--text-soft);
+	}
+	.switch {
+		flex: none;
+		width: 34px;
+		height: 20px;
+		margin: 0;
+		appearance: none;
+		border-radius: 10px;
+		background: var(--border);
+		position: relative;
+		cursor: pointer;
+		transition: background 0.15s;
+	}
+	.switch::after {
+		content: '';
+		position: absolute;
+		top: 2px;
+		left: 2px;
+		width: 16px;
+		height: 16px;
+		border-radius: 50%;
+		background: #fff;
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+		transition: transform 0.15s;
+	}
+	.switch:checked {
+		background: var(--accent);
+	}
+	.switch:checked::after {
+		transform: translateX(14px);
+	}
+	.switch:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+	.order {
+		display: flex;
+		flex-direction: column;
+	}
+	.icon-btn.small {
+		width: 26px;
+		height: 22px;
+	}
+	details {
+		margin-top: 6px;
+		font-size: 13px;
+	}
+	summary {
+		cursor: pointer;
+		color: var(--accent);
+	}
+	.raw {
+		margin: 6px 0 0;
+		padding: 8px;
+		border-radius: 6px;
+		background: var(--bg-soft);
+		font: 12px var(--mono);
+		white-space: pre-wrap;
+		word-break: break-word;
+	}
+	fieldset {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		margin: 0;
+		padding: 0;
+		border: 0;
+	}
+	legend {
+		margin-bottom: 6px;
+		font-size: 13px;
+		color: var(--text-soft);
+	}
+	.rule {
+		display: flex;
+		gap: 6px;
+		align-items: center;
+	}
+	.rule .field {
+		width: auto;
+		height: 34px;
+	}
+	.rule .grow {
+		flex: 1;
+		min-width: 0;
+	}
+	.btn.link {
+		align-self: flex-start;
+		border: 0;
+		background: none;
+		padding: 0;
+		color: var(--accent);
+		font-weight: 600;
+	}
+	.status {
+		margin: 0 0 14px;
+		padding: 10px 12px;
+		border-radius: var(--radius);
+		background: var(--bg-soft);
+	}
+	.status.on {
+		background: var(--accent-soft);
+	}
+	.dates {
+		display: flex;
+		gap: 12px;
+		flex-wrap: wrap;
+	}
+	.dates label {
+		flex: 1;
+		min-width: 160px;
+	}
+	.inline {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		color: var(--text);
+	}
+	.small-num {
+		width: 90px;
+	}
+	.chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-bottom: 14px;
+	}
+	.chip {
+		height: 30px;
+		padding: 0 12px;
+		border: 1px solid var(--border);
+		border-radius: 15px;
+		background: var(--bg);
+		color: var(--text-soft);
+		font-weight: 500;
+	}
+	.chip:hover {
+		background: var(--bg-hover);
+	}
+	.chip.on {
+		border-color: var(--accent);
+		background: var(--accent-soft);
+		color: var(--accent);
+	}
+	.chip .n {
+		margin-left: 4px;
+		font-size: 12px;
+		opacity: 0.75;
+	}
+	.add-chip {
+		border-style: dashed;
+	}
+	.chip-form {
+		display: flex;
+		gap: 6px;
+	}
+	.chip-form .field {
+		height: 30px;
+		width: 180px;
+	}
+	.group-head {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+		margin-bottom: 12px;
+	}
+	.group-head h2 {
+		flex: 1;
+		margin: 0;
+	}
 	@media (max-width: 760px) {
 		.menu {
 			display: inline-grid;
@@ -546,6 +1350,15 @@ $effect(() => {
 			padding: 16px;
 		}
 		.add {
+			flex-wrap: wrap;
+		}
+		.rule {
+			flex-wrap: wrap;
+		}
+		.rule .field {
+			flex: 1 1 40%;
+		}
+		.filters li {
 			flex-wrap: wrap;
 		}
 	}

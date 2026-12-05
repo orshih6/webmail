@@ -10,9 +10,10 @@ import type { MessageSummary } from '$lib/api/types/MessageSummary';
 import type { MoveResult } from '$lib/api/types/MoveResult';
 import type { Prefs } from '$lib/api/types/Prefs';
 import type { SearchResults } from '$lib/api/types/SearchResults';
+import type { SortKey } from '$lib/api/types/SortKey';
 import Conversation from '$lib/components/Conversation.svelte';
 import Icon from '$lib/components/Icon.svelte';
-import Menu from '$lib/components/Menu.svelte';
+import Menu, { type MenuItem } from '$lib/components/Menu.svelte';
 import MessageView, { prefetchMessage } from '$lib/components/MessageView.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
 import { display, shortDate } from '$lib/format';
@@ -47,6 +48,61 @@ const selected = new SvelteSet<number>();
 const current = $derived(app.folders.find((f) => f.path === folder));
 const showRecipient = $derived(current?.special === 'sent' || current?.special === 'drafts');
 const inDrafts = $derived(current?.special === 'drafts');
+const inJunk = $derived(current?.special === 'junk');
+const inArchive = $derived(current?.special === 'archive');
+
+// ---- Sort order (saved in prefs, like Roundcube's list options) ---------------------------
+/** In Sent and Drafts the sender is always you, so "From" sorts by recipient there. */
+const sortKey = $derived.by<SortKey>(() => {
+	const k = app.prefs.sort;
+	if (showRecipient && k === 'from') return 'to';
+	if (!showRecipient && k === 'to') return 'from';
+	return k;
+});
+const sortOrder = $derived(app.prefs.sort_desc ? 'desc' : 'asc');
+const sorted = $derived(app.prefs.sort !== 'arrival' || !app.prefs.sort_desc);
+
+async function setSort(patch: Partial<Prefs>) {
+	const before = { ...app.prefs };
+	Object.assign(app.prefs, patch);
+	try {
+		app.prefs = await api<Prefs>('POST', '/prefs', app.prefs);
+	} catch (e) {
+		app.prefs = before;
+		fail(e);
+	}
+}
+
+function orderLabels(k: SortKey): [string, string] {
+	if (k === 'arrival' || k === 'date') return ['Newest first', 'Oldest first'];
+	if (k === 'size') return ['Largest first', 'Smallest first'];
+	return ['Z to A', 'A to Z'];
+}
+
+const sortItems = $derived.by<MenuItem[]>(() => {
+	const keys: [SortKey, string][] = [
+		['arrival', 'Received'],
+		['date', 'Sent date'],
+		[showRecipient ? 'to' : 'from', showRecipient ? 'To' : 'From'],
+		['subject', 'Subject'],
+		['size', 'Size']
+	];
+	const [desc, asc] = orderLabels(sortKey);
+	const text = (k: SortKey) => k === 'subject' || k === 'from' || k === 'to';
+	return [
+		{ heading: 'Sort by' },
+		...keys.map(([k, label]) => ({
+			label,
+			checked: sortKey === k,
+			// A new key starts in its natural direction: newest / largest first, A to Z.
+			run: () => setSort({ sort: k, sort_desc: !text(k) })
+		})),
+		'separator' as const,
+		{ heading: 'Order' },
+		{ label: desc, checked: app.prefs.sort_desc, run: () => setSort({ sort_desc: true }) },
+		{ label: asc, checked: !app.prefs.sort_desc, run: () => setSort({ sort_desc: false }) }
+	];
+});
 
 /** First load of a view shows skeletons (`loading`); a refresh of rows already on screen
  *  shows only the thin progress line (`refreshing`). */
@@ -57,7 +113,7 @@ async function load(key: string, showSpinner: boolean) {
 	try {
 		const res = await api<MessagePage>(
 			'GET',
-			`/messages?${qs({ folder, q: query, filter, page: pageNo, page_size: app.prefs.page_size })}`
+			`/messages?${qs({ folder, q: query, filter, page: pageNo, page_size: app.prefs.page_size, sort: sortKey, order: sortOrder })}`
 		);
 		cache.set(key, res);
 		if (key === listKey()) list = res;
@@ -69,7 +125,8 @@ async function load(key: string, showSpinner: boolean) {
 	}
 }
 let shownKey = '';
-const listKey = () => `${folder}\n${query}\n${filter}\n${pageNo}\n${app.prefs.page_size}`;
+const listKey = () =>
+	`${folder}\n${query}\n${filter}\n${pageNo}\n${app.prefs.page_size}\n${sortKey}\n${sortOrder}`;
 
 // ---- Search across all folders ------------------------------------------------------------
 let hits = $state<SearchResults | null>(null);
@@ -190,7 +247,7 @@ async function setFlag(flag: FlagName, value: boolean, uids = targets()) {
 	}
 }
 
-async function remove(kind: 'delete' | 'junk' | 'move', to?: string) {
+async function remove(kind: 'delete' | 'junk' | 'notjunk' | 'archive' | 'move', to?: string) {
 	const uids = targets();
 	if (!uids.length) return;
 	// From Trash (or with no Trash) a delete is permanent: the one action Undo can't reverse.
@@ -221,7 +278,11 @@ async function remove(kind: 'delete' | 'junk' | 'move', to?: string) {
 			? `${count} deleted`
 			: kind === 'junk'
 				? `${count} marked as junk`
-				: `${count} moved to ${where}`;
+				: kind === 'notjunk'
+					? `${count} marked as not junk and moved to Inbox`
+					: kind === 'archive'
+						? `${count} archived`
+						: `${count} moved to ${where}`;
 		undoToast(text, folder, result, undoMove);
 	} catch (e) {
 		if (list && !allMode) {
@@ -398,7 +459,8 @@ function onkey(e: KeyboardEvent) {
 			if (uid) selected.has(uid) ? selected.delete(uid) : selected.add(uid);
 		},
 		Delete: () => remove('delete'),
-		'!': () => remove('junk'),
+		'!': () => remove(inJunk ? 'notjunk' : 'junk'),
+		e: () => !inArchive && remove('archive'),
 		'/': () => searchEl?.focus(),
 		Escape: () => (selected.size ? selected.clear() : nav({ m: null }))
 	};
@@ -426,7 +488,12 @@ function onkey(e: KeyboardEvent) {
 					<option value="">Move to…</option>
 					{#each moveTargets as f (f.path)}<option value={f.path}>{f.name}</option>{/each}
 				</select>
-				{#if current?.special !== 'junk'}
+				{#if !inArchive}
+					<button class="icon-btn" title="Archive (e)" onclick={() => remove('archive')}><Icon name="archive" /></button>
+				{/if}
+				{#if inJunk}
+					<button class="icon-btn" title="Not junk (!)" onclick={() => remove('notjunk')}><Icon name="notJunk" /></button>
+				{:else if specialPath('junk')}
 					<button class="icon-btn" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
 				{/if}
 				<button class="icon-btn danger" title="Delete (#)" onclick={() => remove('delete')}><Icon name="trash" /></button>
@@ -447,6 +514,11 @@ function onkey(e: KeyboardEvent) {
 						aria-label="Search"
 					/>
 				</form>
+				<span class="sort" class:on={sorted}>
+					<Menu label="Sort messages" items={sortItems}>
+						{#snippet trigger()}<Icon name="sort" />{/snippet}
+					</Menu>
+				</span>
 				<button
 					class="icon-btn"
 					class:on={conversations}
@@ -631,7 +703,14 @@ function onkey(e: KeyboardEvent) {
 					<option value="">Move…</option>
 					{#each moveTargets as f (f.path)}<option value={f.path}>{f.name}</option>{/each}
 				</select>
-				{#if current?.special !== 'junk' && specialPath('junk')}
+				{#if !inArchive}
+					<button class="icon-btn" title="Archive (e)" onclick={() => remove('archive')}><Icon name="archive" /></button>
+				{/if}
+				{#if inJunk}
+					<button class="btn notjunk" title="Not junk (!)" onclick={() => remove('notjunk')}
+						><Icon name="notJunk" size={16} /> <span>Not junk</span></button
+					>
+				{:else if specialPath('junk')}
 					<button class="icon-btn" title="Junk (!)" onclick={() => remove('junk')}><Icon name="junk" /></button>
 				{/if}
 				<button class="icon-btn danger" title="Delete (#)" onclick={() => remove('delete')}><Icon name="trash" /></button>
@@ -735,8 +814,15 @@ function onkey(e: KeyboardEvent) {
 		background: var(--bg);
 		padding: 0 6px;
 	}
-	.icon-btn.on {
+	.icon-btn.on,
+	.sort.on :global(.trigger) {
 		color: var(--accent);
+	}
+	.notjunk {
+		height: 32px;
+		padding: 0 10px;
+		gap: 6px;
+		white-space: nowrap;
 	}
 	.icon-btn.danger:hover {
 		color: var(--danger);
@@ -986,7 +1072,8 @@ function onkey(e: KeyboardEvent) {
 		.reply {
 			padding: 0 8px;
 		}
-		.reply span {
+		.reply span,
+		.notjunk span {
 			display: none;
 		}
 		.move {

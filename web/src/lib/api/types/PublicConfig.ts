@@ -4,4 +4,8 @@ export type PublicConfig = { app_name: string, version: string, license: string,
 /**
  * Where to get the source of the version running here (AGPL-3.0 §13).
  */
-source_url: string, };
+source_url: string, 
+/**
+ * Mail filters and the automatic reply are available (ManageSieve is configured).
+ */
+filters: boolean, };

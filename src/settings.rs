@@ -7,11 +7,15 @@ use sqlx::{PgPool, types::Json};
 
 use crate::{
     error::{AppError, AppResult},
-    types::{Contact, ContactInput, Identity, IdentityInput, Prefs},
+    types::{
+        Address, Contact, ContactGroup, ContactGroupInput, ContactInput, Identity, IdentityInput,
+        Prefs, Suggestion,
+    },
 };
 
 const MAX_IDENTITIES: i64 = 20;
 const MAX_CONTACTS: i64 = 5000;
+const MAX_GROUPS: i64 = 200;
 
 pub async fn prefs(db: &PgPool, owner: &str) -> AppResult<Prefs> {
     let row: Option<(Json<Prefs>,)> = sqlx::query_as("SELECT data FROM prefs WHERE owner = $1")
@@ -309,4 +313,186 @@ pub async fn is_contact(db: &PgPool, owner: &str, email: &str) -> AppResult<bool
     .fetch_optional(db)
     .await?;
     Ok(r.is_some())
+}
+
+// ---- Contact groups -----------------------------------------------------------------------
+
+/// The account's groups, alphabetically, each with its members' contact ids.
+pub async fn groups(db: &PgPool, owner: &str) -> AppResult<Vec<ContactGroup>> {
+    let rows: Vec<(i64, String, Vec<i64>)> = sqlx::query_as(
+        "SELECT g.id, g.name,
+                coalesce(array_agg(m.contact_id) FILTER (WHERE m.contact_id IS NOT NULL), '{}')
+         FROM contact_groups g
+         LEFT JOIN contact_group_members m ON m.group_id = g.id
+         WHERE g.owner = $1
+         GROUP BY g.id
+         ORDER BY lower(g.name)",
+    )
+    .bind(owner)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, members)| ContactGroup { id, name, members })
+        .collect())
+}
+
+pub async fn save_group(
+    db: &PgPool,
+    owner: &str,
+    g: &ContactGroupInput,
+) -> AppResult<ContactGroup> {
+    let name = clean_line(&g.name, "group name", 100)?;
+    if name.is_empty() {
+        return Err(AppError::BadRequest("give the group a name".into()));
+    }
+    let taken = |e: sqlx::Error| match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            AppError::BadRequest(format!("you already have a group called “{name}”"))
+        }
+        _ => e.into(),
+    };
+    let id: Option<(i64,)> = match g.id {
+        Some(id) => sqlx::query_as(
+            "UPDATE contact_groups SET name = $3 WHERE id = $1 AND owner = $2 RETURNING id",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(&name)
+        .fetch_optional(db)
+        .await
+        .map_err(taken)?,
+        None => {
+            let n: (i64,) = sqlx::query_as("SELECT count(*) FROM contact_groups WHERE owner = $1")
+                .bind(owner)
+                .fetch_one(db)
+                .await?;
+            if n.0 >= MAX_GROUPS {
+                return Err(AppError::BadRequest("too many groups".into()));
+            }
+            sqlx::query_as("INSERT INTO contact_groups (owner, name) VALUES ($1, $2) RETURNING id")
+                .bind(owner)
+                .bind(&name)
+                .fetch_optional(db)
+                .await
+                .map_err(taken)?
+        }
+    };
+    let id = id.ok_or(AppError::NotFound)?.0;
+    groups(db, owner)
+        .await?
+        .into_iter()
+        .find(|g| g.id == id)
+        .ok_or(AppError::NotFound)
+}
+
+/// Deletes the group, not its contacts.
+pub async fn delete_group(db: &PgPool, owner: &str, id: i64) -> AppResult<()> {
+    sqlx::query("DELETE FROM contact_groups WHERE id = $1 AND owner = $2")
+        .bind(id)
+        .bind(owner)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Adds or removes members. Both the group and every contact must be the owner's own saved
+/// contacts: ids that aren't are ignored.
+pub async fn group_members(
+    db: &PgPool,
+    owner: &str,
+    group: i64,
+    contacts: &[i64],
+    add: bool,
+) -> AppResult<ContactGroup> {
+    let mine: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM contact_groups WHERE id = $1 AND owner = $2")
+            .bind(group)
+            .bind(owner)
+            .fetch_optional(db)
+            .await?;
+    if mine.is_none() {
+        return Err(AppError::NotFound);
+    }
+    if contacts.len() > 5000 {
+        return Err(AppError::BadRequest("too many contacts".into()));
+    }
+    if add {
+        sqlx::query(
+            "INSERT INTO contact_group_members (group_id, contact_id)
+             SELECT $1, c.id FROM contacts c
+             WHERE c.owner = $2 AND c.saved AND c.id = ANY($3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(group)
+        .bind(owner)
+        .bind(contacts)
+        .execute(db)
+        .await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM contact_group_members WHERE group_id = $1 AND contact_id = ANY($2)",
+        )
+        .bind(group)
+        .bind(contacts)
+        .execute(db)
+        .await?;
+    }
+    groups(db, owner)
+        .await?
+        .into_iter()
+        .find(|g| g.id == group)
+        .ok_or(AppError::NotFound)
+}
+
+/// Autocomplete while typing a recipient: matching groups (with their members' addresses)
+/// first, then contacts as `contacts()` ranks them.
+pub async fn recipients(db: &PgPool, owner: &str, q: &str) -> AppResult<Vec<Suggestion>> {
+    let q = q.trim();
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    let pat = format!("%{}%", q.replace(['\\', '%', '_'], ""));
+    let rows: Vec<(i64, String, Vec<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT g.id, g.name,
+                array_agg(c.name ORDER BY lower(coalesce(nullif(c.name, ''), c.email))),
+                array_agg(c.email ORDER BY lower(coalesce(nullif(c.name, ''), c.email)))
+         FROM contact_groups g
+         JOIN contact_group_members m ON m.group_id = g.id
+         JOIN contacts c ON c.id = m.contact_id AND c.owner = g.owner
+         WHERE g.owner = $1 AND g.name ILIKE $2
+         GROUP BY g.id
+         ORDER BY lower(g.name)
+         LIMIT 5",
+    )
+    .bind(owner)
+    .bind(&pat)
+    .fetch_all(db)
+    .await?;
+    let mut out: Vec<Suggestion> = rows
+        .into_iter()
+        .map(|(id, name, names, emails)| Suggestion::Group {
+            id,
+            name,
+            members: names
+                .into_iter()
+                .zip(emails)
+                .map(|(n, email)| Address {
+                    name: (!n.is_empty()).then_some(n),
+                    email,
+                })
+                .collect(),
+        })
+        .collect();
+    out.extend(
+        contacts(db, owner, Some(q))
+            .await?
+            .into_iter()
+            .map(|c| Suggestion::Contact {
+                id: c.id,
+                name: c.name,
+                email: c.email,
+            }),
+    );
+    Ok(out)
 }

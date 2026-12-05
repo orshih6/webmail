@@ -10,6 +10,7 @@ pub mod mime;
 pub mod ratelimit;
 pub mod session;
 pub mod settings;
+pub mod sieve;
 pub mod types;
 
 use std::{sync::Arc, time::Duration};
@@ -36,12 +37,15 @@ pub struct AppState {
     pub live: Arc<imap::idle::Live>,
     pub limiter: Arc<ratelimit::LoginLimiter>,
     pub messages: Arc<cache::MessageCache>,
+    /// Filters and the automatic reply; `None` when SIEVE_HOST is not set.
+    pub sieve: Option<Arc<sieve::Sieve>>,
 }
 
 impl AppState {
     pub fn new(config: Config, db: PgPool) -> Self {
         let config = Arc::new(config);
         Self {
+            sieve: sieve::Sieve::new(&config).map(Arc::new),
             pool: Arc::new(imap::Pool::new(config.clone())),
             live: Arc::default(),
             limiter: Arc::default(),

@@ -20,11 +20,13 @@ services:
       ENABLE_OPENDMARC: "0"
       ENABLE_POLICYD_SPF: "0"
       ENABLE_RSPAMD: "0"
+      ENABLE_MANAGESIEVE: "1"   # filters and the automatic reply (port 4190, STARTTLS)
       PERMIT_DOCKER: none
       LOG_LEVEL: warn
     ports:
       - "3993:993"
       - "3465:465"
+      - "34190:4190"
     volumes:
       - ./tls:/tls:ro
       - ./mail-config:/tmp/docker-mailserver

@@ -54,7 +54,15 @@ result — CI fails if it is stale. Never edit those files by hand.
   connections per user+IP and every webmail request comes from one IP. Never open a
   connection outside `imap::Pool` / the IDLE watcher.
 - **Mail path**: implicit TLS only (IMAPS 993 / SMTPS 465); credentials never cross a
-  plaintext socket.
+  plaintext socket. ManageSieve (`src/sieve/`, port 4190) has no implicit-TLS port: it
+  STARTTLSes and refuses to authenticate unless TLS is up.
+- **Sieve scripts use Roundcube's layout** (`# rule:[Name]`, `if false # …` for a disabled
+  rule, the "Out of Office" rule for the automatic reply; `src/sieve/fixtures/` is real
+  Roundcube output). Anything the editor can't represent becomes a `raw` filter and is
+  written back as it was: saving must never drop a rule another program wrote. Flag
+  actions are written before `fileinto`/`redirect` (they take the flags set before them).
+- **Contact groups** hold only the owner's saved contacts; membership changes check both
+  the group and each contact against `owner`.
 - **Message HTML is hostile.** It is sanitized server-side (ammonia) *and* rendered only
   inside a `sandbox` iframe without `allow-scripts`/`allow-same-origin`. Remote images are
   blocked until the user opts in. Never `{@html}` message content into the app document.
@@ -66,6 +74,10 @@ result — CI fails if it is stale. Never edit those files by hand.
 - **Only raster images render inline** (`mime::previewable`: png/jpeg/gif/webp). SVG and
   everything else is download-only.
 - Unknown `/api/*` paths are 404, never the SPA fallback.
+- **Newest first is sort-then-reverse**, not `SORT (REVERSE ARRIVAL)`: servers break ties
+  by ascending sequence number even under REVERSE (`ops::sort_order`).
+- **STATUS never runs on the selected mailbox**: `ops::folders` UNSELECTs first, else
+  Dovecot answers unread counts from the session's stale view and new mail goes unnoticed.
 - **Sorted UID lists are cached per user** (`Conn::sorted`), keyed on UIDVALIDITY +
   HIGHESTMODSEQ + EXISTS from `SELECT (CONDSTORE)`. Any change to the folder (arrival,
   expunge, flag) moves HIGHESTMODSEQ, so a hit is never stale; servers without CONDSTORE

@@ -1,7 +1,8 @@
 <script lang="ts">
 import { api, qs } from '$lib/api/client';
-import type { Contact } from '$lib/api/types/Contact';
-import { full } from '$lib/format';
+import type { Address } from '$lib/api/types/Address';
+import type { Suggestion } from '$lib/api/types/Suggestion';
+import { display, full } from '$lib/format';
 
 let {
 	value = $bindable(''),
@@ -9,7 +10,7 @@ let {
 	label
 }: { value: string; input?: HTMLInputElement; label: string } = $props();
 
-let hits = $state<Contact[]>([]);
+let hits = $state<Suggestion[]>([]);
 let active = $state(0);
 let timer: ReturnType<typeof setTimeout> | undefined;
 let seq = 0;
@@ -28,10 +29,9 @@ function oninput() {
 	const mine = ++seq;
 	timer = setTimeout(async () => {
 		try {
-			const res = await api<Contact[]>('GET', `/contacts?${qs({ q })}`);
+			const res = await api<Suggestion[]>('GET', `/recipients?${qs({ q })}`);
 			if (mine !== seq) return; // a newer keystroke won
-			const already = value.toLowerCase();
-			hits = res.filter((c) => !already.includes(`<${c.email.toLowerCase()}>`));
+			hits = res.filter((s) => s.kind === 'group' || !present(s.email));
 			active = 0;
 		} catch {
 			hits = [];
@@ -39,12 +39,33 @@ function oninput() {
 	}, 120);
 }
 
-function pick(c: Contact) {
+/** Whether `email` is among the comma-separated entries in `text` (bare or as <email>). */
+function listed(text: string, email: string) {
+	const e = email.toLowerCase();
+	return text
+		.toLowerCase()
+		.split(',')
+		.some((part) => part.trim() === e || part.includes(`<${e}>`));
+}
+const present = (email: string) => listed(value, email);
+
+/** A contact adds one address; a group adds each member not already there. The entry
+ *  being typed is replaced. */
+function pick(s: Suggestion) {
 	const head = value.slice(0, value.lastIndexOf(',') + 1);
-	value = `${head ? `${head} ` : ''}${full({ name: c.name || null, email: c.email })}, `;
+	const adding: Address[] =
+		s.kind === 'group' ? s.members : [{ name: s.name || null, email: s.email }];
+	const fresh = adding.filter((a) => !listed(head, a.email));
+	value = `${head ? `${head} ` : ''}${fresh.map(full).join(', ')}${fresh.length ? ', ' : ''}`;
 	hits = [];
 	input?.focus();
 }
+
+const key = (s: Suggestion) => `${s.kind}-${s.id}`;
+const preview = (members: Address[]) => {
+	const names = members.slice(0, 3).map(display).join(', ');
+	return members.length > 3 ? `${names} +${members.length - 3}` : names;
+};
 
 function onkeydown(e: KeyboardEvent) {
 	if (!hits.length) return;
@@ -76,7 +97,7 @@ function onkeydown(e: KeyboardEvent) {
 	/>
 	{#if hits.length}
 		<ul id={listId} role="listbox">
-			{#each hits as c, i (c.id)}
+			{#each hits as c, i (key(c))}
 				<li
 					id="{listId}-{i}"
 					role="option"
@@ -87,8 +108,14 @@ function onkeydown(e: KeyboardEvent) {
 						pick(c);
 					}}
 				>
-					{#if c.name}<strong>{c.name}</strong>{/if}
-					<span>{c.email}</span>
+					{#if c.kind === 'group'}
+						<span class="g" aria-hidden="true">●</span>
+						<strong>{c.name}</strong>
+						<span>Group · {c.members.length} {c.members.length === 1 ? 'person' : 'people'}: {preview(c.members)}</span>
+					{:else}
+						{#if c.name}<strong>{c.name}</strong>{/if}
+						<span>{c.email}</span>
+					{/if}
 				</li>
 			{/each}
 		</ul>
@@ -140,5 +167,12 @@ function onkeydown(e: KeyboardEvent) {
 	li span {
 		color: var(--text-soft);
 		font-size: 13px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	li .g {
+		color: var(--accent);
+		font-size: 9px;
+		align-self: center;
 	}
 </style>

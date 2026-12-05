@@ -130,6 +130,7 @@ const SORT_CACHE: usize = 16;
 
 struct SortEntry {
     folder: String,
+    /// SORT program and SEARCH criteria.
     criteria: String,
     validity: Option<u32>,
     modseq: u64,
@@ -172,29 +173,45 @@ impl Conn {
     /// Paging and returning to a folder then skip the server-side sort and the transfer of
     /// every UID. Servers without CONDSTORE are never cached.
     pub async fn sorted(&mut self, folder: &str, criteria: &str) -> AppResult<Arc<Vec<u32>>> {
+        self.sorted_by(folder, &ops::NEWEST_FIRST, criteria).await
+    }
+
+    /// `sorted` in another `order` (see `ops::sort_order`).
+    pub async fn sorted_by(
+        &mut self,
+        folder: &str,
+        order: &ops::Order,
+        criteria: &str,
+    ) -> AppResult<Arc<Vec<u32>>> {
         let mb = ops::select(self.s(), folder).await?;
         let Some(modseq) = mb.highest_modseq else {
-            return Ok(Arc::new(ops::sorted_uids(self.s(), criteria).await?));
+            return Ok(Arc::new(ops::sorted_uids(self.s(), order, criteria).await?));
         };
+        // The cache keys on the order too: one folder can be open in two orders.
+        let key = format!(
+            "{}{}\n{criteria}",
+            order.program,
+            if order.reverse { " (reversed)" } else { "" }
+        );
         let sorts = &mut self.guard.sorts;
         if let Some(e) = sorts.iter().find(|e| {
             e.folder == folder
-                && e.criteria == criteria
+                && e.criteria == key
                 && e.validity == mb.uid_validity
                 && e.modseq == modseq
                 && e.exists == mb.exists
         }) {
             return Ok(e.uids.clone());
         }
-        let uids = Arc::new(ops::sorted_uids(self.s(), criteria).await?);
+        let uids = Arc::new(ops::sorted_uids(self.s(), order, criteria).await?);
         let sorts = &mut self.guard.sorts;
-        sorts.retain(|e| !(e.folder == folder && e.criteria == criteria));
+        sorts.retain(|e| !(e.folder == folder && e.criteria == key));
         if sorts.len() >= SORT_CACHE {
             sorts.pop_front();
         }
         sorts.push_back(SortEntry {
             folder: folder.to_owned(),
-            criteria: criteria.to_owned(),
+            criteria: key,
             validity: mb.uid_validity,
             modseq,
             exists: mb.exists,

@@ -81,12 +81,19 @@ export async function apiClient(email, password) {
 }
 
 /** Puts an account back to a known state: default prefs, no saved identities, empty
- *  address book, no user folders. Mail in system folders is left alone. */
+ *  address book and groups, no filters or automatic reply, no user folders. Mail in system
+ *  folders is left alone. */
 export async function resetAccount(email, password) {
   const api = await apiClient(email, password);
   await api('POST', '/api/prefs', {});
   for (const i of await api('GET', '/api/identities')) if (i.id !== null) await api('DELETE', `/api/identities/${i.id}`);
   for (const c of await api('GET', '/api/contacts')) await api('DELETE', `/api/contacts/${c.id}`);
+  for (const g of await api('GET', '/api/groups')) await api('DELETE', `/api/groups/${g.id}`);
+  if ((await (await fetch(`${BASE}/api/config`)).json()).filters)
+    await api('POST', '/api/filters', {
+      filters: [],
+      vacation: { enabled: false, subject: '', body: '', start: null, end: null, zone: null, days: null, addresses: [] }
+    });
   const folders = (await api('GET', '/api/folders')).filter((f) => !f.special && f.path !== 'INBOX');
   folders.sort((a, b) => b.path.length - a.path.length); // children first
   for (const f of folders) await api('POST', '/api/folders/delete', { folder: f.path });

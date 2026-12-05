@@ -25,6 +25,7 @@ services:
       DATABASE_URL: postgres://webmail:webmail@postgres:5432/webmail
       IMAP_HOST: mail
       SMTP_HOST: mail
+      SIEVE_HOST: mail # filters and out-of-office
       APP_NAME: Webmail (demo)
       # Demo only: the test mail server's certificate is self-signed, and the demo runs on
       # plain http. Never set these two in a real deployment.
@@ -113,6 +114,7 @@ services:
       ENABLE_OPENDMARC: "0"
       ENABLE_POLICYD_SPF: "0"
       ENABLE_RSPAMD: "0"
+      ENABLE_MANAGESIEVE: "1"
       PERMIT_DOCKER: connected-networks
       LOG_LEVEL: warn
     volumes:

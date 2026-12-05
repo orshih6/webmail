@@ -8,12 +8,9 @@ issue first for anything large.
 
 - **Translations.** The UI is English-only. Extract strings and add a locale switch
   (browser default, overridable in Settings).
-- **Filters and vacation replies** via ManageSieve (RFC 5804): a simple rule editor
-  (from / to / subject → move, mark, forward) and an out-of-office reply.
-- **Quota** display from `GETQUOTAROOT` ("2.1 GB of 5 GB used").
-- **Desktop notifications** for new mail (the live-update stream already exists).
-- **"Not junk"** and spam-training hooks; show calendar invitations (`text/calendar`)
-  readably.
+- Show calendar invitations (`text/calendar`) readably.
+- Canned responses (saved replies), read receipts, message priority.
+- Folder subscriptions; vCard import/export.
 
 ## Later
 
@@ -35,3 +32,6 @@ issue first for anything large.
   conversation view, rich-text compose with inline images.
 - Undo for delete/move, resilience to mail-server outages, session-expiry recovery,
   large-mailbox performance, accessibility (WCAG 2.1 AA).
+- Filters and out-of-office over ManageSieve (Roundcube-compatible scripts), sort orders,
+  Archive and Not junk (`$Junk`/`$NotJunk` keywords for spam training), quota, new-mail
+  desktop notifications and sound, contact groups.

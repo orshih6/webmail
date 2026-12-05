@@ -1038,3 +1038,323 @@ async fn message_cache_keeps_flags_fresh_and_users_apart() {
             .await;
     }
 }
+
+/// Sort orders, archive, not-junk, quota, filters + automatic reply (ManageSieve) and
+/// contact groups.
+#[tokio::test]
+async fn organising_mail() {
+    if std::env::var("WEBMAIL_IT").as_deref() != Ok("1") {
+        eprintln!("skipped: set WEBMAIL_IT=1 with the dev stack running");
+        return;
+    }
+    let config = Config::from_env().unwrap();
+    assert!(config.sieve_host.is_some(), "dev.env sets SIEVE_HOST");
+    let pool = db::connect(&config.database_url).await.unwrap();
+    let app = app(AppState::new(config, pool));
+    let tag: u32 = rand::random();
+    let alice = Client::login(&app, "alice@example.test", "alicepass")
+        .await
+        .unwrap();
+    let bob = Client::login(&app, "bob@example.test", "bobpass")
+        .await
+        .unwrap();
+    assert_eq!(bob.get("/api/config").await["filters"], true);
+    let subjects = |v: &[Value]| -> Vec<String> {
+        v.iter()
+            .map(|m| m["subject"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // ---- Sort: by subject both ways, by size, default newest first.
+    for (s, body) in [("b", "xx"), ("a", "x".repeat(4000).as_str()), ("c", "x")] {
+        alice
+            .post(
+                "/api/send",
+                compose("bob@example.test", &format!("sort{tag} {s}"), body),
+            )
+            .await;
+    }
+    bob.wait_for("INBOX", &format!("sort{tag} c")).await;
+    for s in ["a", "b"] {
+        bob.wait_for("INBOX", &format!("sort{tag} {s}")).await;
+    }
+    let sorted = |order: &'static str, key: &'static str| {
+        let bob = &bob;
+        async move {
+            let v = bob
+                .get(&format!(
+                    "/api/messages?folder=INBOX&q=sort{tag}&sort={key}&order={order}"
+                ))
+                .await;
+            subjects(v["messages"].as_array().unwrap())
+        }
+    };
+    let s = |x: &str| format!("sort{tag} {x}");
+    assert_eq!(sorted("asc", "subject").await, [s("a"), s("b"), s("c")]);
+    assert_eq!(sorted("desc", "subject").await, [s("c"), s("b"), s("a")]);
+    assert_eq!(sorted("desc", "size").await[0], s("a"));
+    // Delivery order isn't send order; newest-first is oldest-first reversed.
+    let mut oldest = sorted("asc", "arrival").await;
+    oldest.reverse();
+    assert_eq!(sorted("desc", "arrival").await, oldest);
+    let res = bob
+        .req("GET", "/api/messages?folder=INBOX&sort=bogus", None)
+        .await;
+    assert_eq!(res.status(), 400, "unknown sort key");
+
+    // ---- Archive: created on first use, recognised as the archive folder after.
+    let uid = |m: &Value| m["uid"].as_u64().unwrap();
+    let a = bob.wait_for("INBOX", &s("a")).await;
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/archive",
+            Some(json!({"folder": "INBOX", "uids": [uid(&a)]})),
+        )
+        .await;
+    assert_eq!(res.status(), 200);
+    let moved = json_body(res).await;
+    let archive = moved["to"].as_str().unwrap().to_owned();
+    assert_eq!(
+        moved["uids"].as_array().unwrap().len(),
+        1,
+        "undo needs the new uid"
+    );
+    let folders = bob.get("/api/folders").await;
+    assert!(
+        folders
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == archive && f["special"] == "archive"),
+        "{folders}"
+    );
+    let in_archive = bob.wait_for(&archive, &s("a")).await;
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/archive",
+            Some(json!({"folder": archive, "uids": [uid(&in_archive)]})),
+        )
+        .await;
+    assert_eq!(res.status(), 400, "already archived");
+
+    // ---- Junk and back: lands in Inbox again.
+    let b = bob.wait_for("INBOX", &s("b")).await;
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/junk",
+            Some(json!({"folder": "INBOX", "uids": [uid(&b)]})),
+        )
+        .await;
+    let junk = json_body(res).await["to"].as_str().unwrap().to_owned();
+    let in_junk = bob.wait_for(&junk, &s("b")).await;
+    let res = bob
+        .req(
+            "POST",
+            "/api/messages/notjunk",
+            Some(json!({"folder": junk, "uids": [uid(&in_junk)]})),
+        )
+        .await;
+    assert_eq!(json_body(res).await["to"], "INBOX");
+    bob.wait_for("INBOX", &s("b")).await;
+    assert!(bob.list(&junk, &s("b")).await.is_empty());
+
+    // ---- Quota: the dev server reports usage (no limit is set there).
+    let q = bob.get("/api/quota").await;
+    if !q.is_null() {
+        assert!(q["used"].as_u64().unwrap() > 0, "{q}");
+    }
+
+    // ---- Filters: a rule files matching mail into a (non-ASCII) folder and marks it read.
+    let folder_name = format!("Шүүлт {tag}");
+    bob.post(
+        "/api/folders/create",
+        json!({"parent": null, "name": folder_name}),
+    )
+    .await;
+    let folders = bob.get("/api/folders").await;
+    let target = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == folder_name.as_str())
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let filters = json!({
+        "filters": [{
+            "name": format!("Reports {tag}"),
+            "enabled": true,
+            "match": "any",
+            "rules": [
+                {"field": "subject", "op": "contains", "value": format!("filt{tag}")},
+                {"field": "from", "op": "is", "value": "nobody@example.test"}
+            ],
+            "actions": [{"type": "move", "folder": target}, {"type": "mark_read"}, {"type": "stop"}],
+            "raw": null
+        }],
+        "vacation": {
+            "enabled": true, "subject": "Away", "body": "Back on Monday.\nThanks.",
+            "start": "2099-01-01", "end": "2099-01-05", "zone": "+0800", "days": 3, "addresses": []
+        }
+    });
+    let res = bob.req("POST", "/api/filters", Some(filters.clone())).await;
+    assert_eq!(res.status(), 200, "{}", json_body(res).await);
+    let stored = bob.get("/api/filters").await;
+    let mut expect = filters.clone();
+    // Stored flags-first, so the move takes the \\Seen flag along.
+    expect["filters"][0]["actions"] =
+        json!([{"type": "mark_read"}, {"type": "move", "folder": target}, {"type": "stop"}]);
+    assert_eq!(stored, expect, "what was saved is what loads");
+    alice
+        .post(
+            "/api/send",
+            compose("bob@example.test", &format!("filt{tag} report"), "q3"),
+        )
+        .await;
+    let filed = bob.wait_for(&target, &format!("filt{tag} report")).await;
+    assert_eq!(filed["flags"]["seen"], true, "marked read by the filter");
+    assert!(bob.list("INBOX", &format!("filt{tag}")).await.is_empty());
+
+    // Invalid input is refused before anything is written.
+    let mut bad = filters.clone();
+    bad["filters"][0]["actions"] = json!([{"type": "forward", "to": "not an address"}]);
+    let res = bob.req("POST", "/api/filters", Some(bad)).await;
+    assert_eq!(res.status(), 400);
+    assert_eq!(bob.get("/api/filters").await, expect, "unchanged");
+
+    // Clean up: no filters, no reply.
+    bob.post("/api/filters", json!({"filters": [], "vacation": {"enabled": false, "subject": "", "body": "", "start": null, "end": null, "zone": null, "days": null, "addresses": []}}))
+        .await;
+    assert!(
+        bob.get("/api/filters").await["filters"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    bob.post("/api/folders/delete", json!({"folder": target}))
+        .await;
+
+    // ---- Contact groups: owner-scoped, suggested while typing, expand to members.
+    let mut ids = vec![];
+    for (n, e) in [
+        ("Gina", format!("gina{tag}@example.test")),
+        ("Hal", format!("hal{tag}@example.test")),
+    ] {
+        let res = alice
+            .req(
+                "POST",
+                "/api/contacts",
+                Some(json!({"id": null, "name": n, "email": e})),
+            )
+            .await;
+        ids.push(json_body(res).await["id"].as_i64().unwrap());
+    }
+    let res = alice
+        .req(
+            "POST",
+            "/api/groups",
+            Some(json!({"id": null, "name": format!("Team{tag}")})),
+        )
+        .await;
+    let group = json_body(res).await;
+    let gid = group["id"].as_i64().unwrap();
+    let res = alice
+        .req(
+            "POST",
+            "/api/groups",
+            Some(json!({"id": null, "name": format!("team{tag}")})),
+        )
+        .await;
+    assert_eq!(res.status(), 400, "names are unique, ignoring case");
+    let g = json_body(
+        alice
+            .req(
+                "POST",
+                &format!("/api/groups/{gid}/members"),
+                Some(json!({"contacts": ids, "add": true})),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(g["members"].as_array().unwrap().len(), 2);
+    let hits = alice.get(&format!("/api/recipients?q=team{tag}")).await;
+    let first = &hits[0];
+    assert_eq!(first["kind"], "group");
+    assert_eq!(
+        first["members"][0]["email"],
+        format!("gina{tag}@example.test")
+    );
+    assert_eq!(
+        first["members"][1]["email"],
+        format!("hal{tag}@example.test")
+    );
+    let hits = alice.get(&format!("/api/recipients?q=gina{tag}")).await;
+    assert_eq!(hits[0]["kind"], "contact");
+
+    // Bob sees none of it and can't change it.
+    assert!(
+        bob.get("/api/groups")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["id"] != gid)
+    );
+    let res = bob
+        .req(
+            "POST",
+            &format!("/api/groups/{gid}/members"),
+            Some(json!({"contacts": [], "add": false})),
+        )
+        .await;
+    assert_eq!(res.status(), 404);
+    bob.req("DELETE", &format!("/api/groups/{gid}"), None).await;
+    assert!(
+        bob.get(&format!("/api/recipients?q=team{tag}"))
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        alice
+            .get("/api/groups")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == gid)
+    );
+
+    // Deleting a contact takes it out of the group; deleting the group keeps the contacts.
+    alice
+        .req("DELETE", &format!("/api/contacts/{}", ids[0]), None)
+        .await;
+    let gs = alice.get("/api/groups").await;
+    let g = gs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == gid)
+        .unwrap();
+    assert_eq!(g["members"], json!([ids[1]]));
+    alice
+        .req("DELETE", &format!("/api/groups/{gid}"), None)
+        .await;
+    assert!(
+        alice
+            .get("/api/contacts")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == ids[1])
+    );
+    alice
+        .req("DELETE", &format!("/api/contacts/{}", ids[1]), None)
+        .await;
+}

@@ -10,7 +10,10 @@ use crate::{
     error::AppResult,
     session::Auth,
     settings,
-    types::{Contact, ContactInput, Identity, IdentityInput, Prefs},
+    types::{
+        Contact, ContactGroup, ContactGroupInput, ContactInput, GroupMembersRequest, Identity,
+        IdentityInput, Prefs, Suggestion,
+    },
 };
 
 pub async fn get_prefs(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Prefs>> {
@@ -79,4 +82,49 @@ pub async fn delete_contact(
 ) -> AppResult<StatusCode> {
     settings::delete_contact(&st.db, &auth.email, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct RecipientQuery {
+    q: String,
+}
+
+pub async fn recipients(
+    State(st): State<AppState>,
+    auth: Auth,
+    Query(q): Query<RecipientQuery>,
+) -> AppResult<Json<Vec<Suggestion>>> {
+    Ok(Json(settings::recipients(&st.db, &auth.email, &q.q).await?))
+}
+
+pub async fn groups(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<ContactGroup>>> {
+    Ok(Json(settings::groups(&st.db, &auth.email).await?))
+}
+
+pub async fn save_group(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(g): Json<ContactGroupInput>,
+) -> AppResult<Json<ContactGroup>> {
+    Ok(Json(settings::save_group(&st.db, &auth.email, &g).await?))
+}
+
+pub async fn delete_group(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> AppResult<StatusCode> {
+    settings::delete_group(&st.db, &auth.email, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn group_members(
+    State(st): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+    Json(r): Json<GroupMembersRequest>,
+) -> AppResult<Json<ContactGroup>> {
+    Ok(Json(
+        settings::group_members(&st.db, &auth.email, id, &r.contacts, r.add).await?,
+    ))
 }

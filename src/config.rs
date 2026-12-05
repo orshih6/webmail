@@ -16,6 +16,12 @@ pub struct Config {
     pub imap_port: u16,
     pub smtp_host: String,
     pub smtp_port: u16,
+    /// ManageSieve server for filters and the automatic reply (SIEVE_HOST); `None` hides them.
+    pub sieve_host: Option<String>,
+    pub sieve_port: u16,
+    /// Name the sieve server's certificate is checked against (SIEVE_TLS_NAME, default
+    /// SIEVE_HOST) — for reaching it by an internal address that the certificate doesn't name.
+    pub sieve_tls_name: Option<String>,
     /// Dev only (dev/compose.yml uses a self-signed cert). Never set in the cluster.
     pub tls_accept_invalid_certs: bool,
     /// Off only for plain-http local development.
@@ -41,6 +47,9 @@ impl Config {
             imap_port: var_or("IMAP_PORT", "993").parse().context("IMAP_PORT")?,
             smtp_host: required("SMTP_HOST")?,
             smtp_port: var_or("SMTP_PORT", "465").parse().context("SMTP_PORT")?,
+            sieve_host: optional("SIEVE_HOST"),
+            sieve_port: var_or("SIEVE_PORT", "4190").parse().context("SIEVE_PORT")?,
+            sieve_tls_name: optional("SIEVE_TLS_NAME"),
             tls_accept_invalid_certs: var_or("TLS_ACCEPT_INVALID_CERTS", "0") == "1",
             cookie_secure: var_or("COOKIE_SECURE", "1") != "0",
             message_cache_bytes: var_or("MESSAGE_CACHE_MB", "64")
@@ -62,6 +71,13 @@ fn required(key: &str) -> Result<String> {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .with_context(|| format!("{key} is required"))
+}
+
+fn optional(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
 }
 
 fn var_or(key: &str, default: &str) -> String {

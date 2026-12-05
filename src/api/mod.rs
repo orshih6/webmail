@@ -1,6 +1,7 @@
 mod auth;
 mod compose;
 mod events;
+mod filters;
 mod mail;
 mod settings;
 
@@ -50,6 +51,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/folders/rename", post(mail::rename_folder))
         .route("/folders/delete", post(mail::delete_folder))
         .route("/folders/read", post(mail::mark_folder_read))
+        .route("/quota", get(mail::quota))
         .route("/messages", get(mail::list))
         .route("/message", get(mail::message))
         .route("/thread", get(mail::thread))
@@ -57,6 +59,9 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/messages/move", post(mail::move_messages))
         .route("/messages/delete", post(mail::delete))
         .route("/messages/junk", post(mail::junk))
+        .route("/messages/notjunk", post(mail::not_junk))
+        .route("/messages/archive", post(mail::archive))
+        .route("/filters", get(filters::get).post(filters::save))
         .route("/login", post(auth::login))
         .route_layer(middleware::from_fn_with_state(quick, deadline));
 
@@ -98,6 +103,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(settings::contacts).post(settings::save_contact),
         )
         .route("/contacts/{id}", delete(settings::delete_contact))
+        .route("/recipients", get(settings::recipients))
+        .route("/groups", get(settings::groups).post(settings::save_group))
+        .route("/groups/{id}", delete(settings::delete_group))
+        .route("/groups/{id}/members", post(settings::group_members))
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
 
@@ -116,6 +125,7 @@ async fn public_config(
         version: env!("CARGO_PKG_VERSION").to_owned(),
         license: env!("CARGO_PKG_LICENSE").to_owned(),
         source_url: st.config.source_url.clone(),
+        filters: st.sieve.is_some(),
     })
 }
 

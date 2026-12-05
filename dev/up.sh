@@ -18,6 +18,8 @@ if [[ ! -s mail-config/postfix-accounts.cf ]]; then
     echo "$user@example.test|$hash" >> mail-config/postfix-accounts.cf
   done
 fi
+# A storage limit, so the quota meter has something to show (production servers set one).
+[[ -s mail-config/dovecot-quotas.cf ]] || printf 'alice@example.test:1G\nbob@example.test:1G\n' > mail-config/dovecot-quotas.cf
 docker compose up -d
 # Dovecot picks up new accounts within a few seconds; wait until IMAPS answers.
 for i in $(seq 1 30); do

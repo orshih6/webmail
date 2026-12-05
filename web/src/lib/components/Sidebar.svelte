@@ -4,7 +4,8 @@ import { page } from '$app/state';
 import { api } from '$lib/api/client';
 import type { Folder } from '$lib/api/types/Folder';
 import type { MoveResult } from '$lib/api/types/MoveResult';
-import { folderUrl } from '$lib/format';
+import type { Quota } from '$lib/api/types/Quota';
+import { folderUrl, size } from '$lib/format';
 import { app, brand, clearComposeBackups, fail, toast, undoToast } from '$lib/state.svelte';
 import Icon, { type IconName } from './Icon.svelte';
 import Menu, { type MenuItem } from './Menu.svelte';
@@ -27,6 +28,27 @@ const current = $derived(page.url.pathname === '/mail' ? page.url.searchParams.g
 const depth = (f: Folder) => (f.delimiter ? f.path.split(f.delimiter).length - 1 : 0);
 const hasChildren = (f: Folder) =>
 	!!f.delimiter && app.folders.some((x) => x.path.startsWith(f.path + f.delimiter));
+
+// ---- Storage quota ------------------------------------------------------------------------
+let quota = $state<Quota | null>(null);
+let quotaAt = 0;
+// Refreshed with the folders (live updates, focus), at most every 30 s: it changes slowly.
+$effect(() => {
+	void app.changed;
+	if (!app.email || Date.now() - quotaAt < 30_000) return;
+	quotaAt = Date.now();
+	api<Quota | null>('GET', '/quota')
+		.then((q) => (quota = q))
+		.catch(() => {});
+});
+const used = $derived(quota?.limit ? Math.min(100, (quota.used / quota.limit) * 100) : null);
+const quotaText = $derived(
+	quota
+		? quota.limit
+			? `${size(quota.used)} of ${size(quota.limit)} used`
+			: `${size(quota.used)} used`
+		: ''
+);
 
 // ---- Inline create / rename -------------------------------------------------------------
 type Edit = { mode: 'create'; parent: string | null } | { mode: 'rename'; folder: Folder };
@@ -273,6 +295,27 @@ async function logout() {
 		<a href="/mail/settings" onclick={() => (app.drawer = false)}><Icon name="sliders" size={17} /> Settings</a>
 	</div>
 
+	{#if quota}
+		<div class="quota" title="{quotaText}{used !== null ? ` (${Math.round(used)}%)` : ''}">
+			{#if used !== null}
+				<div
+					class="meter"
+					class:warn={used >= 80}
+					class:full={used >= 95}
+					role="meter"
+					aria-label="Storage used"
+					aria-valuemin={0}
+					aria-valuemax={100}
+					aria-valuenow={Math.round(used)}
+					aria-valuetext={quotaText}
+				>
+					<span style:width="{Math.max(used, 1)}%"></span>
+				</div>
+			{/if}
+			<span class="quota-text">{quotaText}</span>
+		</div>
+	{/if}
+
 	<div class="account">
 		<span class="who" title={app.email}>{app.email}</span>
 		<button class="icon-btn" title="Sign out" aria-label="Sign out" onclick={logout}>
@@ -432,6 +475,32 @@ async function logout() {
 	.links a:hover {
 		background: var(--bg-hover);
 		color: var(--text);
+	}
+	.quota {
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		padding: 4px 10px 2px;
+		font-size: 12px;
+		color: var(--text-soft);
+	}
+	.meter {
+		height: 4px;
+		border-radius: 2px;
+		background: var(--border);
+		overflow: hidden;
+	}
+	.meter span {
+		display: block;
+		height: 100%;
+		border-radius: 2px;
+		background: var(--accent);
+	}
+	.meter.warn span {
+		background: var(--star);
+	}
+	.meter.full span {
+		background: var(--danger);
 	}
 	.account {
 		display: flex;

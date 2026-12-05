@@ -45,6 +45,9 @@ spec:
               value: CHANGE_ME.example.com
             - name: SMTP_HOST
               value: CHANGE_ME.example.com
+            # Filters and out-of-office (ManageSieve, port 4190). Remove to hide them.
+            - name: SIEVE_HOST
+              value: CHANGE_ME.example.com
             - name: APP_NAME
               value: Webmail
             - name: DATABASE_URL

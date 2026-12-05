@@ -1,4 +1,5 @@
 <script lang="ts">
+import { untrack } from 'svelte';
 import { goto } from '$app/navigation';
 import { api } from '$lib/api/client';
 import type { Folder } from '$lib/api/types/Folder';
@@ -8,6 +9,7 @@ import ConnectionBanner from '$lib/components/ConnectionBanner.svelte';
 import ReauthDialog from '$lib/components/ReauthDialog.svelte';
 import Sidebar from '$lib/components/Sidebar.svelte';
 import Skeleton from '$lib/components/Skeleton.svelte';
+import { newMail } from '$lib/notify';
 import { app, applyTheme, fail } from '$lib/state.svelte';
 
 let { children } = $props();
@@ -37,6 +39,7 @@ async function refreshFolders() {
 		) {
 			const n = after - before;
 			app.announcement = `${n} new message${n === 1 ? '' : 's'} in Inbox`;
+			newMail(n);
 		}
 	} catch (e) {
 		fail(e);
@@ -89,9 +92,10 @@ $effect(() => {
 	};
 });
 
-// Live changes and window focus also refresh the unread counts.
+// Live changes and window focus also refresh the unread counts. Untracked: refreshFolders
+// reads and then replaces app.folders, which would otherwise re-run this effect forever.
 $effect(() => {
-	if (app.changed > 0) refreshFolders();
+	if (app.changed > 0) untrack(refreshFolders);
 });
 
 $effect(() => {

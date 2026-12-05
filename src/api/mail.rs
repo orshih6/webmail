@@ -16,14 +16,22 @@ use crate::{
     settings,
     types::{
         CreateFolderRequest, FlagRequest, Folder, FolderRequest, MessageDetail, MessagePage,
-        MoveRequest, MoveResult, RemoteImages, RenameFolderRequest, SearchHit, SearchResults,
-        Special, Thread, UidsRequest,
+        MoveRequest, MoveResult, Quota, RemoteImages, RenameFolderRequest, SearchHit,
+        SearchResults, SortKey, Special, Thread, UidsRequest,
     },
 };
 
 pub async fn folders(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Folder>>> {
     let mut c = st.pool.get(&auth).await?;
     let out = ops::folders(c.s()).await?;
+    c.release();
+    Ok(Json(out))
+}
+
+/// Storage used and allowed; `null` when the server doesn't report a quota.
+pub async fn quota(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Option<Quota>>> {
+    let mut c = st.pool.get(&auth).await?;
+    let out = ops::quota(c.s()).await?;
     c.release();
     Ok(Json(out))
 }
@@ -40,6 +48,11 @@ pub struct ListQuery {
     /// "unread" or "flagged".
     #[serde(default)]
     filter: Option<String>,
+    #[serde(default)]
+    sort: Option<SortKey>,
+    /// "asc" or "desc" (default).
+    #[serde(default)]
+    order: Option<String>,
 }
 
 pub async fn list(
@@ -51,8 +64,12 @@ pub async fn list(
     let page_size = q.page_size.unwrap_or(50).clamp(10, 200);
     let criteria = filtered(q.q.as_deref(), q.filter.as_deref())?;
 
+    let order = ops::sort_order(
+        q.sort.unwrap_or_default(),
+        q.order.as_deref() != Some("asc"),
+    );
     let mut c = st.pool.get(&auth).await?;
-    let uids = c.sorted(&q.folder, &criteria).await?;
+    let uids = c.sorted_by(&q.folder, &order, &criteria).await?;
     let start = ((page - 1) * page_size) as usize;
     let slice: Vec<u32> = uids
         .iter()
@@ -504,20 +521,66 @@ pub async fn junk(
     let mut c = st.pool.get(&auth).await?;
     let sp = ops::specials(c.s()).await?;
     let junk = sp.require(Special::Junk)?.to_owned();
-    let mut uids = vec![];
-    if junk != r.folder {
-        ops::select(c.s(), &r.folder).await?;
-        uids = ops::move_tracked(c.s(), &r.uids, &junk)
-            .await?
-            .into_iter()
-            .map(|(_, d)| d)
-            .collect();
-    }
+    let uids = tag_and_move(&mut c, &r, &junk, true).await?;
     c.release();
     Ok(Json(MoveResult {
         to: Some(junk),
         uids,
     }))
+}
+
+/// From Junk back to Inbox, tagged `$NotJunk` for spam training.
+pub async fn not_junk(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(r): Json<UidsRequest>,
+) -> AppResult<Json<MoveResult>> {
+    let mut c = st.pool.get(&auth).await?;
+    let uids = tag_and_move(&mut c, &r, "INBOX", false).await?;
+    c.release();
+    Ok(Json(MoveResult {
+        to: Some("INBOX".into()),
+        uids,
+    }))
+}
+
+async fn tag_and_move(
+    c: &mut crate::imap::Conn,
+    r: &UidsRequest,
+    to: &str,
+    junk: bool,
+) -> AppResult<Vec<u32>> {
+    ops::select(c.s(), &r.folder).await?;
+    ops::mark_junk(c.s(), &r.uids, junk).await;
+    if to == r.folder {
+        return Ok(vec![]);
+    }
+    Ok(ops::move_tracked(c.s(), &r.uids, to)
+        .await?
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect())
+}
+
+/// To the archive folder, which is created the first time (no folder to set up first).
+pub async fn archive(
+    State(st): State<AppState>,
+    auth: Auth,
+    Json(r): Json<UidsRequest>,
+) -> AppResult<Json<MoveResult>> {
+    let mut c = st.pool.get(&auth).await?;
+    let to = ops::archive_folder(c.s()).await?;
+    if to == r.folder {
+        return Err(AppError::BadRequest("already in the archive".into()));
+    }
+    ops::select(c.s(), &r.folder).await?;
+    let uids = ops::move_tracked(c.s(), &r.uids, &to)
+        .await?
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect();
+    c.release();
+    Ok(Json(MoveResult { to: Some(to), uids }))
 }
 
 /// Only Trash and Junk can be emptied: anywhere else one click would destroy real mail.
@@ -534,7 +597,7 @@ pub async fn empty_folder(
         ));
     }
     ops::select(c.s(), &r.folder).await?;
-    let all = ops::sorted_uids(c.s(), "ALL").await?;
+    let all = ops::sorted_uids(c.s(), &ops::NEWEST_FIRST, "ALL").await?;
     if !all.is_empty() {
         ops::expunge(c.s(), &all).await?;
     }

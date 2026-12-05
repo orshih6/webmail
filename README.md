@@ -29,12 +29,20 @@ It has no user database of its own — people sign in with their mail account.
 ## Features
 
 - **Mail** — threaded conversations across Inbox and Sent, search in one or all folders,
-  unread/starred filters, star, move, junk, delete with **Undo**, drag messages onto
-  folders, live updates (IMAP IDLE → server-sent events).
+  unread/starred filters, sort by received or sent date, sender, subject or size, star,
+  move, **archive** (`e`), junk and **not junk**, delete with **Undo**, drag messages onto
+  folders, live updates (IMAP IDLE → server-sent events), new-mail desktop notifications
+  and sound.
+- **Filters and out of office** — server-side rules (from / to / subject / body / size →
+  move, copy, forward, mark read, star, delete) and an automatic reply with dates, over
+  ManageSieve. Stored in Roundcube's format, so filters made in either client are the
+  same filters; rules written by other programs are kept untouched.
 - **Writing** — plain text or rich text (formatting, links, pasted images sent inline),
   attachments up to 25 MB, drafts that autosave, reply/reply-all/forward, identities with
-  signatures, address book with autocomplete.
-- **Folders** — create, nest, rename, delete, mark all read; Unicode names.
+  signatures, address book with **groups** and autocomplete (a group expands to its
+  members).
+- **Folders** — create, nest, rename, delete, mark all read; Unicode names; storage used
+  of your quota.
 - **Reading** — view source, download `.eml`, print, image attachment previews.
 - **Built for real use** — fast on 20,000-message folders (~12 ms per page), opened
   messages cached and the next one preloaded so `j`/`k` feel instant, a calm
@@ -63,7 +71,9 @@ assumes both:
   cookie, so a database dump alone yields nothing usable.
 - **Strict CSP** (hashed inline bootstrap, no third-party origins), CSRF tokens on every
   mutation, `SameSite=Strict` cookies, login rate limiting per IP and per account.
-- **Implicit TLS only** to the mail server (IMAPS 993, SMTPS 465).
+- **Implicit TLS only** to the mail server (IMAPS 993, SMTPS 465). ManageSieve has no
+  implicit-TLS port: that connection is upgraded with STARTTLS and refuses to sign in
+  without it.
 - **The From address is always the signed-in account.** Identities change only the
   display name, Reply-To and signature.
 - Attachments, "view source" and print pages are served under a `sandbox` CSP; only
@@ -109,6 +119,9 @@ All configuration is environment variables.
 | `SMTP_HOST` | — (required) | SMTPS server |
 | `DATABASE_URL` | — (required) | Postgres, e.g. `postgres://user:pass@host/webmail`; migrations run at startup |
 | `IMAP_PORT` / `SMTP_PORT` | `993` / `465` | implicit TLS ports |
+| `SIEVE_HOST` | — | ManageSieve server for filters and out-of-office (port 4190, STARTTLS); unset hides them |
+| `SIEVE_PORT` | `4190` | |
+| `SIEVE_TLS_NAME` | `SIEVE_HOST` | name the sieve certificate is checked against, when SIEVE_HOST is an internal address |
 | `APP_NAME` | `Webmail` | name shown in the UI, page titles, installed app and `User-Agent` |
 | `SOURCE_URL` | this repository | link to the source of the version you run (AGPL §13 — point it at your fork if you modify it) |
 | `MAIL_TIMEOUT_SECS` | `30` | how long a request may wait on the mail server (sending gets 4×) |

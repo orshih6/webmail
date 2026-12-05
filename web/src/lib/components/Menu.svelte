@@ -1,7 +1,12 @@
 <script lang="ts">
 import type { Snippet } from 'svelte';
 
-export type MenuItem = { label: string; run: () => void; danger?: boolean } | 'separator';
+/** `checked` makes it one of a set of choices (shown with a tick); `heading` labels the
+ *  items after it. */
+export type MenuItem =
+	| { label: string; run: () => void; danger?: boolean; checked?: boolean }
+	| { heading: string }
+	| 'separator';
 
 let {
 	items,
@@ -19,7 +24,7 @@ function onwindowclick(e: MouseEvent) {
 
 function onkeydown(e: KeyboardEvent) {
 	if (!open) return;
-	const buttons = [...(root?.querySelectorAll<HTMLButtonElement>('[role=menuitem]') ?? [])];
+	const buttons = [...(root?.querySelectorAll<HTMLButtonElement>('[role^=menuitem]') ?? [])];
 	const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
 	if (e.key === 'Escape') {
 		open = false;
@@ -45,7 +50,7 @@ function onkeydown(e: KeyboardEvent) {
 		onclick={(e) => {
 			e.stopPropagation();
 			open = !open;
-			if (open) queueMicrotask(() => root?.querySelector<HTMLElement>('[role=menuitem]')?.focus());
+			if (open) queueMicrotask(() => (root?.querySelector<HTMLElement>('[aria-checked=true]') ?? root?.querySelector<HTMLElement>('[role^=menuitem]'))?.focus());
 		}}>{@render trigger()}</button
 	>
 	{#if open}
@@ -53,15 +58,19 @@ function onkeydown(e: KeyboardEvent) {
 			{#each items as item, i (i)}
 				{#if item === 'separator'}
 					<hr />
+				{:else if 'heading' in item}
+					<div class="heading" role="presentation">{item.heading}</div>
 				{:else}
 					<button
-						role="menuitem"
+						role={item.checked === undefined ? 'menuitem' : 'menuitemradio'}
+						aria-checked={item.checked}
 						class:danger={item.danger}
 						onclick={(e) => {
 							e.stopPropagation();
 							open = false;
 							item.run();
-						}}>{item.label}</button
+						}}
+						>{#if item.checked !== undefined}<span class="tick" aria-hidden="true">{item.checked ? '✓' : ''}</span>{/if}{item.label}</button
 					>
 				{/if}
 			{/each}
@@ -90,7 +99,21 @@ function onkeydown(e: KeyboardEvent) {
 		right: auto;
 		left: 0;
 	}
-	[role='menuitem'] {
+	.heading {
+		padding: 6px 10px 2px;
+		font-size: 11.5px;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		text-transform: uppercase;
+		color: var(--text-faint);
+	}
+	.tick {
+		display: inline-block;
+		width: 18px;
+		color: var(--accent);
+		font-weight: 700;
+	}
+	[role^='menuitem'] {
 		display: block;
 		width: 100%;
 		padding: 7px 10px;
@@ -100,8 +123,8 @@ function onkeydown(e: KeyboardEvent) {
 		text-align: left;
 		white-space: nowrap;
 	}
-	[role='menuitem']:hover,
-	[role='menuitem']:focus-visible {
+	[role^='menuitem']:hover,
+	[role^='menuitem']:focus-visible {
 		background: var(--bg-hover);
 		outline: none;
 	}

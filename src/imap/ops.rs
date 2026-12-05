@@ -14,8 +14,33 @@ use super::{Session, utf7};
 use crate::{
     error::{AppError, AppResult},
     mime,
-    types::{FlagName, Flags, Folder, MessageSummary, Special},
+    types::{FlagName, Flags, Folder, MessageSummary, Quota, SortKey, Special},
 };
+
+/// The Inbox's storage quota, or `None` when the server has no QUOTA extension or sets no
+/// storage resource for this account.
+pub async fn quota(s: &mut Session) -> AppResult<Option<Quota>> {
+    let caps = s.capabilities().await?;
+    // RFC 9208 servers also advertise plain QUOTA.
+    if !caps.has_str("QUOTA") {
+        return Ok(None);
+    }
+    let (_, quotas) = s.get_quota_root("INBOX").await?;
+    Ok(storage(&quotas))
+}
+
+/// STORAGE is counted in units of 1024 octets. A limit of 0 means none was set.
+fn storage(quotas: &[async_imap::types::Quota]) -> Option<Quota> {
+    use async_imap::types::QuotaResourceName;
+    quotas
+        .iter()
+        .flat_map(|q| &q.resources)
+        .find(|r| r.name == QuotaResourceName::Storage)
+        .map(|r| Quota {
+            used: r.usage.saturating_mul(1024),
+            limit: (r.limit > 0).then(|| r.limit.saturating_mul(1024)),
+        })
+}
 
 /// Paths of the special-use folders, as LIST reported them.
 #[derive(Default, Debug, Clone)]
@@ -54,7 +79,7 @@ struct Listed {
 
 async fn list(s: &mut Session) -> AppResult<Vec<Listed>> {
     let names: Vec<_> = s.list(Some(""), Some("*")).await?.try_collect().await?;
-    Ok(names
+    let mut out: Vec<Listed> = names
         .iter()
         .map(|n| {
             let attrs = n.attributes();
@@ -78,7 +103,58 @@ async fn list(s: &mut Session) -> AppResult<Vec<Listed>> {
                 selectable: !attrs.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
             }
         })
-        .collect())
+        .collect();
+    // Many servers (docker-mailserver's Dovecot among them) don't mark an archive folder
+    // with \Archive. Like Roundcube's archive_mbox, a folder named "Archive" is it then.
+    if !out.iter().any(|l| l.special == Some(Special::Archive))
+        && let Some(l) = out.iter_mut().find(|l| {
+            l.special.is_none() && l.selectable && is_archive_name(&l.path, l.delimiter.as_deref())
+        })
+    {
+        l.special = Some(Special::Archive);
+    }
+    Ok(out)
+}
+
+/// "Archive" at the top level, or right under INBOX on servers that keep folders there.
+fn is_archive_name(path: &str, delimiter: Option<&str>) -> bool {
+    let path = match delimiter.and_then(|d| path.strip_prefix(&format!("INBOX{d}"))) {
+        Some(rest) => rest,
+        None => path,
+    };
+    path.eq_ignore_ascii_case(ARCHIVE)
+}
+
+const ARCHIVE: &str = "Archive";
+
+/// The archive folder, created on first use (as Roundcube's archive plugin does).
+pub async fn archive_folder(s: &mut Session) -> AppResult<String> {
+    if let Some(a) = specials(s).await?.archive {
+        return Ok(a);
+    }
+    match create_folder(s, ARCHIVE).await {
+        Ok(()) => Ok(ARCHIVE.to_owned()),
+        // Servers whose personal folders must live under INBOX.
+        Err(AppError::Mail(_)) => {
+            let d = delimiter(s).await?.unwrap_or_else(|| ".".into());
+            let path = format!("INBOX{d}{ARCHIVE}");
+            create_folder(s, &path).await?;
+            Ok(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Tags messages `$Junk` / `$NotJunk` (RFC 5788) so server-side spam training can learn from
+/// the user's choice. Best effort: a folder that refuses keywords changes nothing.
+pub async fn mark_junk(s: &mut Session, uids: &[u32], junk: bool) {
+    let (add, remove) = if junk {
+        ("$Junk", "$NotJunk")
+    } else {
+        ("$NotJunk", "$Junk")
+    };
+    let _ = set_flag(s, uids, remove, false).await;
+    let _ = set_flag(s, uids, add, true).await;
 }
 
 pub async fn specials(s: &mut Session) -> AppResult<Specials> {
@@ -98,6 +174,9 @@ pub async fn specials(s: &mut Session) -> AppResult<Specials> {
 }
 
 pub async fn folders(s: &mut Session) -> AppResult<Vec<Folder>> {
+    // STATUS on the selected mailbox answers from this session's last view of it (Dovecot
+    // does): new mail wouldn't count until the next SELECT. Nothing selected, it's current.
+    let _ = s.run_command_and_check_ok("UNSELECT").await;
     let mut out = Vec::new();
     for l in list(s).await? {
         let (total, unread) = if l.selectable {
@@ -297,12 +376,49 @@ async fn command(s: &mut Session, cmd: &str, mut on: impl FnMut(&Response<'_>)) 
     }
 }
 
-/// `UID SORT (REVERSE ARRIVAL)` over the selected folder: newest first.
-pub async fn sorted_uids(s: &mut Session, criteria: &str) -> AppResult<Vec<u32>> {
+/// A message-list order: a SORT program (RFC 5256), then whether to reverse its result.
+/// Descending orders sort ascending and reverse here: the server breaks ties by sequence
+/// number, ascending even under REVERSE, so `REVERSE ARRIVAL` would list messages that
+/// arrived in the same second oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Order {
+    pub program: &'static str,
+    pub reverse: bool,
+}
+
+/// Newest first: the order everything but the message list uses.
+pub const NEWEST_FIRST: Order = Order {
+    program: "ARRIVAL",
+    reverse: true,
+};
+
+/// The order for a list sorted by `key`. Ties fall back to newest first.
+pub fn sort_order(key: SortKey, desc: bool) -> Order {
+    let program = match (key, desc) {
+        (SortKey::Arrival, _) => "ARRIVAL",
+        (SortKey::Date, true) => "DATE ARRIVAL",
+        (SortKey::Date, false) => "DATE REVERSE ARRIVAL",
+        (SortKey::From, true) => "FROM ARRIVAL",
+        (SortKey::From, false) => "FROM REVERSE ARRIVAL",
+        (SortKey::To, true) => "TO ARRIVAL",
+        (SortKey::To, false) => "TO REVERSE ARRIVAL",
+        (SortKey::Subject, true) => "SUBJECT ARRIVAL",
+        (SortKey::Subject, false) => "SUBJECT REVERSE ARRIVAL",
+        (SortKey::Size, true) => "SIZE ARRIVAL",
+        (SortKey::Size, false) => "SIZE REVERSE ARRIVAL",
+    };
+    Order {
+        program,
+        reverse: desc,
+    }
+}
+
+/// `UID SORT` over the selected folder, in `order`.
+pub async fn sorted_uids(s: &mut Session, order: &Order, criteria: &str) -> AppResult<Vec<u32>> {
     let mut uids = Vec::new();
     command(
         s,
-        &format!("UID SORT (REVERSE ARRIVAL) UTF-8 {criteria}"),
+        &format!("UID SORT ({}) UTF-8 {criteria}", order.program),
         |r| {
             if let Response::MailboxData(MailboxDatum::Sort(ids)) = r {
                 uids.extend_from_slice(ids);
@@ -310,6 +426,9 @@ pub async fn sorted_uids(s: &mut Session, criteria: &str) -> AppResult<Vec<u32>>
         },
     )
     .await?;
+    if order.reverse {
+        uids.reverse();
+    }
     Ok(uids)
 }
 
@@ -526,6 +645,31 @@ pub async fn find_by_message_id(s: &mut Session, message_id: &str) -> AppResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_storage_in_bytes() {
+        use async_imap::types::{Quota as Q, QuotaResource, QuotaResourceName as N};
+        let q = |name, usage, limit| Q {
+            root_name: "User quota".into(),
+            resources: vec![QuotaResource { name, usage, limit }],
+        };
+        assert_eq!(
+            storage(&[q(N::Message, 10, 100), q(N::Storage, 2, 1024)]),
+            Some(Quota {
+                used: 2048,
+                limit: Some(1024 * 1024)
+            })
+        );
+        assert_eq!(
+            storage(&[q(N::Storage, 5, 0)]),
+            Some(Quota {
+                used: 5120,
+                limit: None
+            })
+        );
+        assert_eq!(storage(&[q(N::Message, 1, 2)]), None);
+        assert_eq!(storage(&[]), None);
+    }
 
     #[test]
     fn thread_criteria_or_chain() {

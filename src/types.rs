@@ -112,6 +112,17 @@ pub struct MessageDetail {
     pub attachments: Vec<Attachment>,
 }
 
+/// Mailbox storage from the server's QUOTA extension (RFC 2087/9208), in bytes.
+#[derive(Serialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct Quota {
+    #[ts(type = "number")]
+    pub used: u64,
+    /// `None` when the server reports usage but no limit.
+    #[ts(type = "number | null")]
+    pub limit: Option<u64>,
+}
+
 #[derive(Serialize, TS, Debug)]
 #[ts(export)]
 pub struct SessionInfo {
@@ -254,6 +265,23 @@ pub enum RemoteImages {
     Always,
 }
 
+/// What the message list is ordered by (IMAP SORT, RFC 5256).
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum SortKey {
+    /// When the message reached the mailbox.
+    #[default]
+    Arrival,
+    /// The Date header (when it was sent).
+    Date,
+    From,
+    /// For Sent and Drafts, where the sender is always you.
+    To,
+    Subject,
+    Size,
+}
+
 #[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq)]
 #[serde(default)]
 #[ts(export)]
@@ -264,6 +292,13 @@ pub struct Prefs {
     pub compose_html: bool,
     pub theme: Theme,
     pub remote_images: RemoteImages,
+    pub sort: SortKey,
+    /// Newest / largest / Z first.
+    pub sort_desc: bool,
+    /// Show a desktop notification when new mail arrives in Inbox (this browser must allow it).
+    pub notify_desktop: bool,
+    /// Play a short sound when new mail arrives in Inbox.
+    pub notify_sound: bool,
 }
 
 impl Default for Prefs {
@@ -274,6 +309,10 @@ impl Default for Prefs {
             compose_html: false,
             theme: Theme::System,
             remote_images: RemoteImages::Never,
+            sort: SortKey::Arrival,
+            sort_desc: true,
+            notify_desktop: false,
+            notify_sound: false,
         }
     }
 }
@@ -323,6 +362,172 @@ pub struct ContactInput {
     pub email: String,
 }
 
+#[derive(Serialize, TS, Clone, Debug)]
+#[ts(export)]
+pub struct ContactGroup {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: String,
+    /// Ids of the saved contacts in the group.
+    #[ts(type = "number[]")]
+    pub members: Vec<i64>,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct ContactGroupInput {
+    #[ts(type = "number | null")]
+    pub id: Option<i64>,
+    pub name: String,
+}
+
+#[derive(Deserialize, TS, Debug)]
+#[ts(export)]
+pub struct GroupMembersRequest {
+    #[ts(type = "number[]")]
+    pub contacts: Vec<i64>,
+    /// True adds them to the group, false removes them.
+    pub add: bool,
+}
+
+/// An autocomplete suggestion while typing a recipient: one contact, or a group that
+/// expands into its members' addresses.
+#[derive(Serialize, TS, Clone, Debug)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+#[ts(export)]
+pub enum Suggestion {
+    Contact {
+        #[ts(type = "number")]
+        id: i64,
+        name: String,
+        email: String,
+    },
+    Group {
+        #[ts(type = "number")]
+        id: i64,
+        name: String,
+        members: Vec<Address>,
+    },
+}
+
+/// Which messages a filter applies to.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum FilterMatch {
+    /// Every rule matches.
+    All,
+    /// At least one rule matches.
+    Any,
+    /// Every incoming message (no rules).
+    Always,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum RuleField {
+    Subject,
+    From,
+    To,
+    Cc,
+    /// To or Cc.
+    Recipient,
+    Body,
+    /// Message size; the value is a number with an optional K, M or G.
+    Size,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RuleOp {
+    Contains,
+    NotContains,
+    Is,
+    NotIs,
+    /// Size only.
+    Over,
+    /// Size only.
+    Under,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct FilterRule {
+    pub field: RuleField,
+    pub op: RuleOp,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum FilterAction {
+    /// Move to a folder (its IMAP path, as `Folder::path`).
+    Move {
+        folder: String,
+    },
+    /// File a copy in a folder and keep the message in Inbox too.
+    Copy {
+        folder: String,
+    },
+    /// Redirect to another address; no copy is kept.
+    Forward {
+        to: String,
+    },
+    /// Send a copy to another address and keep the message.
+    ForwardCopy {
+        to: String,
+    },
+    /// Delete it on arrival.
+    Discard,
+    MarkRead,
+    Star,
+    /// Don't run the filters after this one.
+    Stop,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq)]
+#[ts(export)]
+pub struct Filter {
+    pub name: String,
+    pub enabled: bool,
+    #[serde(rename = "match")]
+    #[ts(rename = "match")]
+    pub matching: FilterMatch,
+    pub rules: Vec<FilterRule>,
+    pub actions: Vec<FilterAction>,
+    /// Set when the filter uses Sieve this editor can't show (written by another client):
+    /// its exact script text, kept as is. `matching`, `rules` and `actions` are then empty.
+    pub raw: Option<String>,
+}
+
+/// The automatic reply ("out of office").
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Default)]
+#[ts(export)]
+pub struct Vacation {
+    pub enabled: bool,
+    pub subject: String,
+    pub body: String,
+    /// First and last day it replies (YYYY-MM-DD), both optional.
+    pub start: Option<String>,
+    pub end: Option<String>,
+    /// The time zone `start`/`end` are in, as "+0800". The browser sends its own.
+    pub zone: Option<String>,
+    /// Reply to the same sender at most once in this many days (server default if unset).
+    pub days: Option<u32>,
+    /// Kept from scripts other clients wrote: the addresses counted as yours.
+    pub addresses: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq, Default)]
+#[ts(export)]
+pub struct Filters {
+    pub filters: Vec<Filter>,
+    pub vacation: Vacation,
+}
+
 #[derive(Serialize, TS, Debug)]
 #[ts(export)]
 pub struct PublicConfig {
@@ -331,6 +536,8 @@ pub struct PublicConfig {
     pub license: String,
     /// Where to get the source of the version running here (AGPL-3.0 §13).
     pub source_url: String,
+    /// Mail filters and the automatic reply are available (ManageSieve is configured).
+    pub filters: bool,
 }
 
 #[derive(Deserialize, TS, Debug)]

@@ -28,7 +28,9 @@ export const longDate = (iso: string | null) =>
 export function size(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-	return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+	if (bytes < 1024 ** 3) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+	const gb = bytes / 1024 ** 3;
+	return `${gb >= 10 || Number.isInteger(gb) ? Math.round(gb) : gb.toFixed(1)} GB`;
 }
 
 export function folderUrl(path: string, extra: Record<string, string | number> = {}) {
